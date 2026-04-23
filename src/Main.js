@@ -1,52 +1,111 @@
-import React, { useEffect, useState } from 'react';
+import { Ionicons } from "@expo/vector-icons";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Animated,
   Image,
   StatusBar,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
-} from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+} from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
 
-import { AuthModal } from './components/AuthModal';
-import { ChangePasswordModal } from './components/ChangePasswordModal';
-import { useAuth } from './config/AuthContext';
+import { AuthModal } from "./components/AuthModal";
+import { ChangePasswordModal } from "./components/ChangePasswordModal";
+import { NotificationModal } from "./components/NotificationModal";
+import { useAuth } from "./config/AuthContext";
+import { S, shadow, T } from "./config/theme";
+import { useNotifications } from "./hooks/useNotification";
 
-import PurchasesScreen from './screens/PurchasesScreen';
-import StockMasterScreen from './screens/StockMasterScreen';
-import UsageScreen from './screens/UsageScreen';
-
-import { S, shadow, T } from './config/theme';
+import PurchasesScreen from "./screens/PurchasesScreen";
+import StockMasterScreen from "./screens/StockMasterScreen";
+import UsageScreen from "./screens/UsageScreen";
 
 const TABS = [
-  { key: 'stock', label: 'Stock', icon: '📊' },
-  { key: 'purchases', label: 'Inventory', icon: '📥' },
-  { key: 'usage', label: 'Usage', icon: '📤' },
+  {
+    key: "stock",
+    label: "Stock",
+    icon: "bar-chart-outline",
+    iconActive: "bar-chart",
+  },
+  {
+    key: "purchases",
+    label: "Inventory",
+    icon: "archive-outline",
+    iconActive: "archive",
+  },
+  { key: "usage", label: "Usage", icon: "flask-outline", iconActive: "flask" },
 ];
 
 export default function Main() {
   const { user, logout, mustChangePassword } = useAuth();
 
-  const [activeTab, setActiveTab] = useState('stock');
+  const [activeTab, setActiveTab] = useState("stock");
   const [showAuth, setShowAuth] = useState(false);
   const [showChangePw, setShowChangePw] = useState(false);
+  const [showNotifs, setShowNotifs] = useState(false);
+
+  const [highlightedRecord, setHighlightedRecord] = useState(null);
+
+  const { notifications, unreadCount, markRead, markAllRead, isRead } =
+    useNotifications();
+
+  // Bell shake on new unread
+  const bellAnim = useRef(new Animated.Value(0)).current;
+  const prevUnread = useRef(0);
+  useEffect(() => {
+    if (unreadCount > prevUnread.current) {
+      Animated.sequence([
+        Animated.timing(bellAnim, {
+          toValue: 6,
+          duration: 55,
+          useNativeDriver: true,
+        }),
+        Animated.timing(bellAnim, {
+          toValue: -6,
+          duration: 55,
+          useNativeDriver: true,
+        }),
+        Animated.timing(bellAnim, {
+          toValue: 4,
+          duration: 50,
+          useNativeDriver: true,
+        }),
+        Animated.timing(bellAnim, {
+          toValue: 0,
+          duration: 50,
+          useNativeDriver: true,
+        }),
+      ]).start();
+    }
+    prevUnread.current = unreadCount;
+  }, [unreadCount]);
 
   useEffect(() => {
-    if (mustChangePassword) {
-      setShowChangePw(true);
-    }
+    if (mustChangePassword) setShowChangePw(true);
   }, [mustChangePassword]);
 
+  const handleNotifNavigate = useCallback((tab, recordId) => {
+    setHighlightedRecord({ tab, id: recordId });
+    setActiveTab(tab);
+    setTimeout(() => setHighlightedRecord(null), 3000);
+  }, []);
+
+  const handleTabChange = (key) => {
+    if (key !== activeTab) setHighlightedRecord(null);
+    setActiveTab(key);
+  };
+
   return (
-    <SafeAreaView style={styles.safe} edges={['top']}>
+    <SafeAreaView style={styles.safe} edges={["top"]}>
       <StatusBar barStyle="dark-content" backgroundColor={T.surface} />
 
-      {/* Header */}
+      {/* ── Header ── */}
       <View style={styles.header}>
         <View style={styles.titleRow}>
           <Image
-            source={require('../assets/images/logo2.png')}
+            source={require("../assets/images/logo2.png")}
             style={styles.logo}
             resizeMode="contain"
           />
@@ -56,49 +115,88 @@ export default function Main() {
           </View>
         </View>
 
-        {user ? (
-          <View style={styles.authActions}>
-            <TouchableOpacity
-              onPress={() => setShowChangePw(true)}
-              style={[styles.authBtn, styles.authBtnIcon]}
-            >
-              <Text style={styles.authBtnText}>🔑</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity onPress={logout} style={styles.authBtn}>
-              <Text style={styles.authBtnText}>Sign Out</Text>
-            </TouchableOpacity>
-          </View>
-        ) : (
+        <View style={styles.headerRight}>
+          {/* Activity / notifications — clock icon */}
           <TouchableOpacity
-            onPress={() => setShowAuth(true)}
-            style={[styles.authBtn, styles.authBtnGold]}
+            onPress={() => setShowNotifs(true)}
+            style={styles.headerIconBtn}
+            activeOpacity={0.7}
           >
-            <Text style={[styles.authBtnText, { color: T.gold }]}>
-              🔐 Sign In
-            </Text>
+            <Animated.View style={{ transform: [{ translateX: bellAnim }] }}>
+              <Ionicons
+                name={unreadCount > 0 ? "time" : "time-outline"}
+                size={22}
+                color={unreadCount > 0 ? T.gold : T.textSub}
+              />
+            </Animated.View>
+            {unreadCount > 0 && (
+              <View style={styles.headerBadge}>
+                <Text style={styles.headerBadgeTxt}>
+                  {unreadCount > 99 ? "99+" : unreadCount}
+                </Text>
+              </View>
+            )}
           </TouchableOpacity>
-        )}
+
+          {user ? (
+            <View style={styles.authActions}>
+              <TouchableOpacity
+                onPress={() => setShowChangePw(true)}
+                style={styles.headerIconBtn}
+              >
+                <Ionicons name="key-outline" size={20} color={T.textSub} />
+              </TouchableOpacity>
+              <TouchableOpacity onPress={logout} style={styles.authBtn}>
+                <Text style={styles.authBtnText}>Sign Out</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <TouchableOpacity
+              onPress={() => setShowAuth(true)}
+              style={[styles.authBtn, styles.authBtnGold]}
+            >
+              <Ionicons name="lock-closed-outline" size={12} color={T.gold} />
+              <Text style={[styles.authBtnText, { color: T.gold }]}>
+                Sign In
+              </Text>
+            </TouchableOpacity>
+          )}
+        </View>
       </View>
 
-      {/* Banner */}
+      {/* ── Auth banner ── */}
       {user && (
         <View style={styles.greenBanner}>
+          <Ionicons name="checkmark-circle" size={13} color={T.green} />
           <Text style={styles.greenBannerText}>
-            ✓ Authenticated — You can now add and edit data
+            Authenticated — you can add and edit data
           </Text>
         </View>
       )}
 
-      {/* Screens */}
+      {/* ── Screens ── */}
       <View style={{ flex: 1 }}>
-        {activeTab === 'stock' && <StockMasterScreen />}
-        {activeTab === 'purchases' && <PurchasesScreen />}
-        {activeTab === 'usage' && <UsageScreen />}
+        {activeTab === "stock" && <StockMasterScreen />}
+        {activeTab === "purchases" && (
+          <PurchasesScreen
+            highlightedId={
+              highlightedRecord?.tab === "purchases"
+                ? highlightedRecord.id
+                : null
+            }
+          />
+        )}
+        {activeTab === "usage" && (
+          <UsageScreen
+            highlightedId={
+              highlightedRecord?.tab === "usage" ? highlightedRecord.id : null
+            }
+          />
+        )}
       </View>
 
-      {/* Tabs */}
-      <SafeAreaView edges={['bottom']} style={styles.tabBarWrapper}>
+      {/* ── Tab bar ── */}
+      <SafeAreaView edges={["bottom"]} style={styles.tabBarWrapper}>
         <View style={styles.tabBar}>
           {TABS.map((tab) => {
             const active = activeTab === tab.key;
@@ -106,13 +204,19 @@ export default function Main() {
               <TouchableOpacity
                 key={tab.key}
                 style={styles.tab}
-                onPress={() => setActiveTab(tab.key)}
+                onPress={() => handleTabChange(tab.key)}
+                activeOpacity={0.7}
               >
                 {active && <View style={styles.tabIndicator} />}
-                <Text style={[styles.tabIcon, active && styles.tabIconActive]}>
-                  {tab.icon}
-                </Text>
-                <Text style={[styles.tabLabel, active && styles.tabLabelActive]}>
+                <Ionicons
+                  name={active ? tab.iconActive : tab.icon}
+                  size={24}
+                  color={active ? T.gold : T.textMuted}
+                  style={{ marginBottom: 2 }}
+                />
+                <Text
+                  style={[styles.tabLabel, active && styles.tabLabelActive]}
+                >
                   {tab.label}
                 </Text>
               </TouchableOpacity>
@@ -121,9 +225,17 @@ export default function Main() {
         </View>
       </SafeAreaView>
 
-      {/* Modals */}
+      {/* ── Modals ── */}
+      <NotificationModal
+        visible={showNotifs}
+        onClose={() => setShowNotifs(false)}
+        notifications={notifications}
+        isRead={isRead}
+        markRead={markRead}
+        markAllRead={markAllRead}
+        onNavigate={handleNotifNavigate}
+      />
       <AuthModal visible={showAuth} onClose={() => setShowAuth(false)} />
-
       <ChangePasswordModal
         visible={showChangePw}
         isForced={mustChangePassword}
@@ -134,120 +246,114 @@ export default function Main() {
 }
 
 const styles = StyleSheet.create({
-  safe: {
-    flex: 1,
-    backgroundColor: T.bg,
-  },
+  safe: { flex: 1, backgroundColor: T.bg },
   header: {
     backgroundColor: T.surface,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
     paddingHorizontal: 16,
-    paddingVertical: 12,
+    paddingVertical: 10,
     borderBottomWidth: 1,
     borderBottomColor: T.border,
   },
+  titleRow: { flexDirection: "row", alignItems: "center" },
+  logo: { width: 52, height: 52, marginRight: 10 },
   appName: {
-    fontSize: 18,
-    fontWeight: '800',
+    fontSize: 17,
+    fontWeight: "800",
     color: T.text,
-    letterSpacing: -0.5,
+    letterSpacing: -0.4,
   },
   appSub: {
     fontSize: 10,
     color: T.gold,
-    textTransform: 'uppercase',
+    textTransform: "uppercase",
     letterSpacing: 1.2,
     marginTop: 1,
   },
-  authActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
+
+  headerRight: { flexDirection: "row", alignItems: "center", gap: 6 },
+  headerIconBtn: {
+    position: "relative",
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: T.accentLight,
+    alignItems: "center",
+    justifyContent: "center",
   },
+  headerBadge: {
+    position: "absolute",
+    top: 2,
+    right: 2,
+    minWidth: 15,
+    height: 15,
+    borderRadius: 8,
+    backgroundColor: T.red,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 3,
+    borderWidth: 1.5,
+    borderColor: T.surface,
+  },
+  headerBadgeTxt: { fontSize: 8, color: "#fff", fontWeight: "800" },
+
+  authActions: { flexDirection: "row", alignItems: "center", gap: 6 },
   authBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
     borderWidth: 1,
     borderColor: T.border,
     borderRadius: S.radius,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingVertical: 6,
   },
-  authBtnGold: {
-    borderColor: T.gold,
-    backgroundColor: T.goldLight,
-  },
-  authBtnIcon: {
-    paddingHorizontal: 8,
-  },
-  authBtnText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: T.textSub,
-  },
+  authBtnGold: { borderColor: T.gold, backgroundColor: T.goldLight },
+  authBtnText: { fontSize: 12, fontWeight: "600", color: T.textSub },
+
   greenBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
     backgroundColor: T.greenLight,
     borderBottomWidth: 1,
     borderBottomColor: T.greenBorder,
-    paddingVertical: 7,
-    paddingHorizontal: 16,
-    alignItems: 'center',
+    paddingVertical: 6,
+    paddingHorizontal: 14,
   },
-  greenBannerText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: T.green,
-  },
+  greenBannerText: { fontSize: 12, fontWeight: "600", color: T.green },
+
   tabBarWrapper: {
     backgroundColor: T.surface,
     borderTopWidth: 1,
     borderTopColor: T.border,
     ...shadow,
   },
-  tabBar: {
-    flexDirection: 'row',
-  },
+  tabBar: { flexDirection: "row" },
   tab: {
     flex: 1,
-    alignItems: 'center',
-    paddingTop: 10,
-    paddingBottom: 8,
-    position: 'relative',
+    alignItems: "center",
+    paddingTop: 8,
+    paddingBottom: 6,
+    position: "relative",
   },
   tabIndicator: {
-    position: 'absolute',
+    position: "absolute",
     top: 0,
-    width: 28,
+    width: 24,
     height: 2.5,
     backgroundColor: T.gold,
     borderBottomLeftRadius: 2,
     borderBottomRightRadius: 2,
   },
-  tabIcon: {
-    fontSize: 20,
-    marginBottom: 3,
-    opacity: 0.45,
-  },
-  tabIconActive: {
-    opacity: 1,
-  },
   tabLabel: {
-    fontSize: 14,
+    fontSize: 13,
     color: T.textMuted,
-    fontWeight: '600',
-    textTransform: 'uppercase',
-    letterSpacing: 0.6,
+    fontWeight: "600",
+    textTransform: "uppercase",
+    letterSpacing: 0.5,
   },
-  tabLabelActive: {
-    color: T.gold,
-  },
-  titleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  logo: {
-    width: 60,
-    height: 60,
-    marginRight: 10,
-  },
+  tabLabelActive: { color: T.gold },
 });
