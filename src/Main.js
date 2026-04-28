@@ -18,6 +18,8 @@ import { useAuth } from "./config/AuthContext";
 import { S, shadow, T } from "./config/theme";
 import { useNotifications } from "./hooks/useNotification";
 
+import * as Notifications from "expo-notifications";
+import { usePushToken } from "./hooks/usePushToken";
 import PurchasesScreen from "./screens/PurchasesScreen";
 import StockMasterScreen from "./screens/StockMasterScreen";
 import UsageScreen from "./screens/UsageScreen";
@@ -40,7 +42,21 @@ const TABS = [
 
 export default function Main() {
   const { user, logout, mustChangePassword } = useAuth();
+  usePushToken();
 
+  // Deep-link from push notification tap
+  useEffect(() => {
+    const sub = Notifications.addNotificationResponseReceivedListener(
+      (response) => {
+        const { tab, recordId } =
+          response.notification.request.content.data ?? {};
+        if (tab && recordId) {
+          handleNotifNavigate(tab, recordId);
+        }
+      },
+    );
+    return () => sub.remove();
+  }, []);
   const [activeTab, setActiveTab] = useState("stock");
   const [showAuth, setShowAuth] = useState(false);
   const [showChangePw, setShowChangePw] = useState(false);

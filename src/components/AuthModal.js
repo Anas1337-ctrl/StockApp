@@ -1,62 +1,73 @@
 // src/components/AuthModal.js
-import React, { useState } from 'react';
+import React, { useState } from "react";
 import {
-  View,
-  Text,
-  Modal,
-  TouchableOpacity,
-  StyleSheet,
-  KeyboardAvoidingView,
-  Platform,
   Image,
-} from 'react-native';
-import { useAuth } from '../config/AuthContext';
-import { Card, Field, Input, Btn } from './UI';
-import { T, S, shadowMd } from '../config/theme';
-import PasswordInput from './PasswordInput.js';
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from "react-native";
+import { useAuth } from "../config/AuthContext";
+import { S, shadowMd, T } from "../config/theme";
+import PasswordInput from "./PasswordInput.js";
+import { Btn, Field, Input } from "./UI";
 
 export function AuthModal({ visible, onClose }) {
   const { login } = useAuth();
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
   const handleLogin = async () => {
     if (!email || !password) {
-      setError('Please fill in all fields.');
+      setError("Please fill in all fields.");
       return;
     }
-    setError('');
+    setError("");
     setLoading(true);
     try {
       await login(email, password);
-      setEmail('');
-      setPassword('');
+      setEmail("");
+      setPassword("");
       onClose();
     } catch (e) {
-      setError('Invalid email or password.');
+      setError("Invalid email or password.");
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      onRequestClose={onClose}
+    >
       <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
         style={styles.overlay}
       >
-        <TouchableOpacity style={StyleSheet.absoluteFill} activeOpacity={1} onPress={onClose} />
+        <TouchableOpacity
+          style={StyleSheet.absoluteFill}
+          activeOpacity={1}
+          onPress={onClose}
+        />
         <View style={styles.container}>
-          <View style={{ alignItems: 'center', marginBottom: 24 }}>
+          <View style={{ alignItems: "center", marginBottom: 24 }}>
             <Image
-              source={require('../../assets/images/logo2.png')}
+              source={require("../../assets/images/logo2.png")}
               style={styles.logo}
               resizeMode="contain"
             />
             <Text style={styles.title}>Sign In</Text>
-            <Text style={styles.subtitle}>Authentication required to enter data</Text>
+            <Text style={styles.subtitle}>
+              Authentication required to enter data
+            </Text>
           </View>
 
           <Field label="Email" required>
@@ -78,11 +89,16 @@ export function AuthModal({ visible, onClose }) {
             </View>
           )}
 
-          <View style={{ flexDirection: 'row', gap: 10, marginTop: 8 }}>
+          <View style={{ flexDirection: "row", gap: 10, marginTop: 8 }}>
             <Btn onPress={onClose} variant="secondary" style={{ flex: 1 }}>
               Cancel
             </Btn>
-            <Btn onPress={handleLogin} variant="gold" style={{ flex: 2 }} loading={loading}>
+            <Btn
+              onPress={handleLogin}
+              variant="gold"
+              style={{ flex: 2 }}
+              loading={loading}
+            >
               Sign In
             </Btn>
           </View>
@@ -99,8 +115,8 @@ export function AuthModal({ visible, onClose }) {
 const styles = StyleSheet.create({
   overlay: {
     flex: 1,
-    backgroundColor: 'rgba(26,25,22,0.55)',
-    justifyContent: 'center',
+    backgroundColor: "rgba(26,25,22,0.55)",
+    justifyContent: "center",
     paddingHorizontal: 20,
   },
   container: {
@@ -111,7 +127,7 @@ const styles = StyleSheet.create({
   },
   title: {
     fontSize: 20,
-    fontWeight: '700',
+    fontWeight: "700",
     color: T.text,
     letterSpacing: -0.3,
   },
@@ -119,7 +135,7 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: T.textSub,
     marginTop: 4,
-    textAlign: 'center',
+    textAlign: "center",
   },
   errorBox: {
     backgroundColor: T.redLight,
@@ -134,7 +150,7 @@ const styles = StyleSheet.create({
   hint: {
     fontSize: 11,
     color: T.textMuted,
-    textAlign: 'center',
+    textAlign: "center",
     marginTop: 16,
     lineHeight: 16,
   },

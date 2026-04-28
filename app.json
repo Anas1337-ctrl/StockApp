@@ -43,6 +43,14 @@
             "backgroundColor": "#ffffff"
           }
         }
+      ],
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/images/adaptive-icon.png",
+          "color": "#C9A84C",
+          "sounds": []
+        }
       ]
     ],
     "experiments": {
