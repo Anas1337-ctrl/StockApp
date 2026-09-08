@@ -26,11 +26,20 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { Badge, Card, EmptyState } from "../components/UI";
+import { EmptyState } from "../components/UI";
 import { useAuth } from "../config/AuthContext";
 import { db } from "../config/firebase";
 import { S, T } from "../config/theme";
 import { useCollection } from "../hooks/useFirestore";
+import { StockGroupCard } from "../components/inventory/StockGroupCard";
+import { StockGroupDetailModal } from "../components/inventory/StockGroupDetailModal";
+import { groupStockItems } from "../services/inventory/inventoryGrouping";
+import {
+  computeLegacyUsedByBatchNumber,
+  getPurchaseStock,
+  isAllocatedUsage,
+  usageRecordsForPurchase,
+} from "../services/inventory/inventoryStock";
 
 // Enable LayoutAnimation on Android
 // if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
@@ -489,6 +498,14 @@ function UsageDetailCard({ record }) {
     }
   };
   const isSample = record.isSample || record.category === "Sample";
+  // FIFO records may have drawn only part of their total from this batch.
+  const fromBatch =
+    isAllocatedUsage(record) && typeof record.quantityFromBatch === "number"
+      ? record.quantityFromBatch
+      : null;
+  const isPartial =
+    fromBatch !== null &&
+    Math.abs(fromBatch - (record.totalOilUsed ?? 0)) > 1e-6;
 
   const renderTagWithHeading = (heading, value) => {
     if (!value) return null;
@@ -518,9 +535,13 @@ function UsageDetailCard({ record }) {
         </View>
         <View style={udc.oilUsedBox}>
           <Text style={[udc.oilUsedValue, isSample && { color: T.green }]}>
-            {fmtKg(record.totalOilUsed)}
+            {fmtKg(fromBatch ?? record.totalOilUsed)}
           </Text>
-          <Text style={udc.oilUsedLabel}>oil used</Text>
+          <Text style={udc.oilUsedLabel}>
+            {isPartial
+              ? `from this batch · ${fmtKg(record.totalOilUsed)} total (FIFO)`
+              : "oil used"}
+          </Text>
         </View>
       </View>
 
@@ -2243,109 +2264,6 @@ function ActiveChip({ label, onRemove }) {
   );
 }
 
-// ── Batch Card ────────────────────────────────────────────────────────────────
-function BatchCard({ item, fmtDate, onPress }) {
-  const hasUsage = item.usageRecords.length > 0;
-  const usageClients = [
-    ...new Set(item.usageRecords.map((u) => u.client).filter(Boolean)),
-  ];
-  const visibleUsageClients = usageClients
-    .slice(0, 3)
-    .map((c) => c.toUpperCase());
-  const remainingUsageClients =
-    usageClients.length - visibleUsageClients.length;
-
-  // Is lastUpdated driven by a usage record (not the purchase date itself)?
-  const updatedByUsage = item.lastUpdated && item.lastUpdated !== item.date;
-
-  return (
-    <TouchableOpacity
-      onPress={hasUsage ? onPress : undefined}
-      activeOpacity={hasUsage ? 0.75 : 1}
-    >
-      <Card style={{ marginBottom: 10 }}>
-        <View style={styles.cardHeader}>
-          <View style={{ flex: 1 }}>
-            <View style={styles.titleRow}>
-              <Text style={styles.oilName}>{item.oilName.toUpperCase()}</Text>
-            </View>
-            {item.fragranceCode ? (
-              <View style={styles.codePill}>
-                <Text style={styles.codePillTxt}>
-                  Frag Code: {item.fragranceCode}
-                </Text>
-              </View>
-            ) : null}
-            <Text style={styles.batchInfo}>{item.supplier.toUpperCase()}</Text>
-            <Text style={styles.batchInfo}>Batch# {item.batchNumber}</Text>
-            <Text style={styles.dateText}>Purchased: {fmtDate(item.date)}</Text>
-            {item.createdByName && (
-              <Text style={styles.addedBy}>Added by {item.createdByName}</Text>
-            )}
-          </View>
-          <View style={{ alignItems: "flex-end", gap: 6 }}>
-            <Badge {...item.status} />
-            {/* Last updated pill */}
-            <View
-              style={[
-                styles.lastUpdatedPill,
-                updatedByUsage && styles.lastUpdatedPillUsage,
-              ]}
-            >
-              <Text style={styles.lastUpdatedDot}>
-                {updatedByUsage ? "🔄" : "📦"}
-              </Text>
-              <Text style={styles.lastUpdatedTxt}>
-                {updatedByUsage ? "Used " : "Added "}
-                {fmtDate(item.lastUpdated)}
-              </Text>
-            </View>
-          </View>
-        </View>
-        <View style={styles.metricsRow}>
-          {[
-            { label: "Purchased", value: fmtKg(item.quantityPurchased) },
-            { label: "Used", value: fmtKg(item.totalUsed) },
-            { label: "Remaining", value: fmtKg(item.remaining) },
-          ].map((m) => (
-            <View
-              key={m.label}
-              style={[
-                styles.metric,
-                m.label === "Remaining" &&
-                  item.remaining <= 0 && { backgroundColor: T.redLight },
-              ]}
-            >
-              <Text
-                style={[
-                  styles.metricValue,
-                  m.label === "Remaining" &&
-                    item.remaining <= 0 && { color: T.red },
-                ]}
-              >
-                {m.value}
-              </Text>
-              <Text style={styles.metricLabel}>{m.label}</Text>
-            </View>
-          ))}
-        </View>
-        {item.usageRecords.length > 0 && (
-          <View style={styles.usageHint}>
-            <Text style={styles.usageHintTxt}>
-              {item.usageRecords.length} usage record
-              {item.usageRecords.length !== 1 ? "s" : ""}
-              {" · "}
-              {visibleUsageClients.join(", ")}
-              {remainingUsageClients > 0 ? `, +${remainingUsageClients}` : ""}
-            </Text>
-            <Text style={styles.usageHintArrow}>›</Text>
-          </View>
-        )}
-      </Card>
-    </TouchableOpacity>
-  );
-}
-
 // ── Main Screen ───────────────────────────────────────────────────────────────
 const EMPTY_FILTERS = {
   search: "",
@@ -2369,7 +2287,10 @@ export default function StockMasterScreen() {
   const [filters, setFilters] = useState(EMPTY_FILTERS);
   const [showFilters, setShowFilters] = useState(false);
   const [exporting, setExporting] = useState(false);
-  const [selectedItem, setSelectedItem] = useState(null);
+  // Selection is stored as keys/ids and resolved against live data below, so
+  // the open modals always show current stock.
+  const [selectedGroupKey, setSelectedGroupKey] = useState(null);
+  const [selectedBatchId, setSelectedBatchId] = useState(null);
   const [showReminder, setShowReminder] = useState(false);
   const [bellDoneMap, setBellDoneMap] = useState({});
   const [searchFocused, setSearchFocused] = useState(false);
@@ -2381,20 +2302,20 @@ export default function StockMasterScreen() {
 
   const loading = pLoading || uLoading;
 
-  // ── Build summary ─────────────────────────────────────────────────────────
+  // ── Build summary (one entry per purchase / batch) ────────────────────────
+  // Stock arithmetic lives in services/inventory/inventoryStock so legacy usage
+  // (matched by batchNumber) and FIFO usage (matched by allocation) are never
+  // double counted. Purchase docs are read only — nothing is written here.
   const summary = useMemo(() => {
+    const legacyUsed = computeLegacyUsedByBatchNumber(usage);
     return purchases.map((p) => {
-      const usageRecords = usage
-        .filter((u) => u.batchNumber === p.batchNumber)
-        .sort(
-          (a, b) => (b.createdAt?.seconds ?? 0) - (a.createdAt?.seconds ?? 0),
-        );
-
-      const totalUsed = usageRecords.reduce(
-        (s, u) => s + (u.totalOilUsed || 0),
-        0,
+      const usageRecords = usageRecordsForPurchase(p, usage).sort(
+        (a, b) => (b.createdAt?.seconds ?? 0) - (a.createdAt?.seconds ?? 0),
       );
-      const status = stockStatus(p.quantityPurchased, totalUsed);
+
+      const stock = getPurchaseStock(p, legacyUsed);
+      const totalUsed = stock.totalUsed;
+      const status = stockStatus(stock.quantityPurchased, totalUsed);
 
       // Latest createdAt timestamp across purchase + all usage records
       const allTimestamps = [
@@ -2416,13 +2337,60 @@ export default function StockMasterScreen() {
         ...p,
         usageRecords,
         totalUsed,
-        remaining: p.quantityPurchased - totalUsed,
+        legacyUsed: stock.legacyUsed,
+        allocatedUsed: stock.allocatedUsed,
+        remaining: stock.remaining,
         status,
         lastUpdated,
         lastActivityAt, // actual Firestore timestamp in seconds
       };
     });
   }, [purchases, usage]);
+
+  // ── Virtual parents (oil + supplier) ──────────────────────────────────────
+  // Calculated in memory from the batches above. Never persisted, no batch
+  // number of its own; children are the real purchase docs in FIFO order.
+  const groups = useMemo(
+    () =>
+      groupStockItems(summary).map((g) => {
+        const seen = new Set();
+        const usageRecords = [];
+        g.batches.forEach((b) =>
+          (b.usageRecords ?? []).forEach((u) => {
+            if (!seen.has(u.id)) {
+              seen.add(u.id);
+              usageRecords.push(u);
+            }
+          }),
+        );
+        const lastUpdated = g.batches.reduce(
+          (max, b) =>
+            b.lastUpdated && b.lastUpdated > max ? b.lastUpdated : max,
+          "",
+        );
+        return {
+          ...g,
+          usageRecords,
+          status: stockStatus(g.totalPurchased, g.totalUsed),
+          lastUpdated: lastUpdated || null,
+          lastActivityAt: Math.max(
+            0,
+            ...g.batches.map((b) => b.lastActivityAt ?? 0),
+          ),
+        };
+      }),
+    [summary],
+  );
+
+  const selectedGroup = useMemo(
+    () => groups.find((g) => g.key === selectedGroupKey) ?? null,
+    [groups, selectedGroupKey],
+  );
+  const selectedItem = useMemo(
+    () =>
+      selectedGroup?.batches.find((b) => b.id === selectedBatchId) ?? null,
+    [selectedGroup, selectedBatchId],
+  );
 
   // ── Alert items ───────────────────────────────────────────────────────────
   const alertItems = useMemo(
@@ -2463,48 +2431,62 @@ export default function StockMasterScreen() {
     out: "Out of Stock",
   };
 
-  // ── Filtered + sorted list ────────────────────────────────────────────────
+  // ── Filtered + sorted list (virtual parents) ──────────────────────────────
+  // Search / supplier / oil / client / date filters match individual batches;
+  // a parent is shown when any of its batches matches. The status filter
+  // applies to the parent's aggregate stock.
   const filtered = useMemo(() => {
-    return summary
-      .filter((item) => {
-        const {
-          search,
-          supplier = [],
-          oil = [],
-          client = [],
-          dateFrom,
-          dateTo,
-          status,
-        } = filters;
-        if (search) {
-          const q = search.toLowerCase();
-          if (
-            ![item.batchNumber, item.oilName, item.supplier].some((f) =>
-              f?.toLowerCase().includes(q),
-            )
-          )
-            return false;
-        }
-        if (supplier.length > 0 && !supplier.includes(item.supplier))
-          return false;
-        if (oil.length > 0 && !oil.includes(item.oilName)) return false;
+    const {
+      search,
+      supplier = [],
+      oil = [],
+      client = [],
+      dateFrom,
+      dateTo,
+      status,
+    } = filters;
+    const batchMatches = (item) => {
+      if (search) {
+        const q = search.toLowerCase();
         if (
-          client.length > 0 &&
-          !item.usageRecords.some((u) => client.includes(u.client))
+          ![item.batchNumber, item.oilName, item.supplier].some((f) =>
+            f?.toLowerCase().includes(q),
+          )
         )
           return false;
-        if (dateFrom && item.date < dateFrom) return false;
-        if (dateTo && item.date > dateTo) return false;
+      }
+      if (supplier.length > 0 && !supplier.includes(item.supplier))
+        return false;
+      if (oil.length > 0 && !oil.includes(item.oilName)) return false;
+      if (
+        client.length > 0 &&
+        !item.usageRecords.some((u) => client.includes(u.client))
+      )
+        return false;
+      if (dateFrom && item.date < dateFrom) return false;
+      if (dateTo && item.date > dateTo) return false;
+      return true;
+    };
+    return groups
+      .filter((g) => {
+        if (!g.batches.some(batchMatches)) return false;
         if (
           status &&
           status !== "all" &&
-          item.status?.label !== STATUS_LABEL_MAP[status]
+          g.status?.label !== STATUS_LABEL_MAP[status]
         )
           return false;
         return true;
       })
       .sort((a, b) => b.lastActivityAt - a.lastActivityAt);
-  }, [summary, filters]);
+  }, [groups, filters]);
+
+  // The real batches behind the visible parents (CSV export keeps its
+  // per-batch format).
+  const filteredBatches = useMemo(
+    () => filtered.flatMap((g) => g.batches),
+    [filtered],
+  );
 
   const activeFilterCount = [
     filters.search,
@@ -2527,7 +2509,7 @@ export default function StockMasterScreen() {
     }));
 
   const handleExport = useCallback(async () => {
-    if (filtered.length === 0) {
+    if (filteredBatches.length === 0) {
       Alert.alert("Nothing to export", "No records match the current filters.");
       return;
     }
@@ -2543,7 +2525,10 @@ export default function StockMasterScreen() {
     try {
       const ts = new Date().toISOString().slice(0, 10);
       const tag = activeFilterCount > 0 ? "_filtered" : "_all";
-      const path = await exportToCSV(filtered, `StockMaster${tag}_${ts}`);
+      const path = await exportToCSV(
+        filteredBatches,
+        `StockMaster${tag}_${ts}`,
+      );
       await Sharing.shareAsync(path, {
         mimeType: "text/csv",
         dialogTitle: "Export Stock Data",
@@ -2554,7 +2539,7 @@ export default function StockMasterScreen() {
     } finally {
       setExporting(false);
     }
-  }, [filtered, activeFilterCount]);
+  }, [filteredBatches, activeFilterCount]);
 
   const fmtDate = (d) => {
     if (!d) return "";
@@ -2588,8 +2573,9 @@ export default function StockMasterScreen() {
         </TouchableOpacity>
 
         <Text style={styles.resultCount}>
-          {filtered.length} of {summary.length} batch
-          {summary.length !== 1 ? "es" : ""}
+          {filtered.length} of {groups.length} oil
+          {groups.length !== 1 ? "s" : ""} · {filteredBatches.length} batch
+          {filteredBatches.length !== 1 ? "es" : ""}
         </Text>
 
         <TouchableOpacity
@@ -2750,24 +2736,35 @@ export default function StockMasterScreen() {
             subtitle="Try adjusting your filters"
           />
         ) : (
-          filtered.map((item) => (
-            <BatchCard
-              key={item.id}
-              item={item}
+          filtered.map((group) => (
+            <StockGroupCard
+              key={group.key}
+              group={group}
               fmtDate={fmtDate}
-              onPress={() => setSelectedItem(item)}
+              onPress={() => setSelectedGroupKey(group.key)}
             />
           ))
         )}
       </ScrollView>
 
-      {/* Usage Modal */}
-      <UsageModal
-        item={selectedItem}
-        visible={!!selectedItem}
-        onClose={() => setSelectedItem(null)}
+      {/* Virtual parent → FIFO batch list → per-batch usage modal */}
+      <StockGroupDetailModal
+        group={selectedGroup}
+        visible={!!selectedGroup}
+        onClose={() => {
+          setSelectedBatchId(null);
+          setSelectedGroupKey(null);
+        }}
         fmtDate={fmtDate}
-      />
+        onSelectBatch={(batch) => setSelectedBatchId(batch.id)}
+      >
+        <UsageModal
+          item={selectedItem}
+          visible={!!selectedItem}
+          onClose={() => setSelectedBatchId(null)}
+          fmtDate={fmtDate}
+        />
+      </StockGroupDetailModal>
 
       {/* Reminder Modal */}
       <ReminderModal

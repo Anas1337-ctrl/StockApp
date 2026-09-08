@@ -32,10 +32,35 @@ import { useAuth } from "../config/AuthContext";
 import { S, T } from "../config/theme";
 import { useCollection } from "../hooks/useFirestore";
 import { usePersistedList } from "../hooks/Usepersistedlist";
+import { FifoAllocationPreview } from "../components/inventory/FifoAllocationPreview";
+import { StockPickerScreen } from "../components/inventory/StockPickerScreen";
+import {
+  describeAllocationsForCsv,
+  describeUsageBatches,
+} from "../components/inventory/inventoryFormat";
+import { allocateFifo } from "../services/inventory/inventoryAllocation";
+import {
+  buildInventoryGroups,
+  eligibleBatchesForDate,
+  getGroupKey,
+} from "../services/inventory/inventoryGrouping";
+import {
+  deleteFifoUsage,
+  isInsufficientStockError,
+  recordFifoUsage,
+  updateFifoUsage,
+} from "../services/inventory/inventoryService";
+import {
+  computeLegacyUsedByBatchNumber,
+  getPurchaseStock,
+  getUsageBatchNumbers,
+  isAllocatedUsage,
+} from "../services/inventory/inventoryStock";
 
 const EMPTY = {
   date: "",
   batchNumber: "",
+  groupKey: "", // selected oil + supplier (virtual parent); batches are chosen by FIFO
   oilName: "",
   supplier: "",
   client: "",
@@ -130,10 +155,11 @@ async function exportUsageToCSV(data, filename) {
         "Total Oil Used (kg)",
         "Remarks",
         "Added By",
+        "FIFO Allocation (batch: kg)",
       ],
       ...data.map((u) => [
         u.date,
-        u.batchNumber,
+        getUsageBatchNumbers(u).join(" + "),
         u.oilName.toUpperCase(),
         u.supplier.toUpperCase(),
         u.fragranceCode ?? "",
@@ -146,6 +172,7 @@ async function exportUsageToCSV(data, filename) {
         Number(u.totalOilUsed ?? 0).toFixed(4),
         u.remarks ?? "",
         u.createdByName ?? "",
+        describeAllocationsForCsv(u),
       ]),
     ];
     const csv = toCSV(rows);
@@ -1223,231 +1250,6 @@ function PickerScreen({ config, onClose }) {
   );
 }
 
-function BatchPickerScreen({ config, onClose }) {
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchFocused, setSearchFocused] = useState(false);
-  const searchRef = useRef(null);
-  if (!config) return null;
-  const { value, onChange, options, purchases, usage, placeholder } = config;
-  const enrichedOptions = useMemo(() => {
-    return options.map((opt) => {
-      const purchase = purchases.find((p) => p.batchNumber === opt.value);
-      const usedKg = usage
-        .filter((u) => u.batchNumber === opt.value)
-        .reduce((s, u) => s + (u.totalOilUsed || 0), 0);
-      const remainingKg = purchase ? purchase.quantityPurchased - usedKg : null;
-      return { ...opt, purchase, remainingKg };
-    });
-  }, [options, purchases, usage]);
-  const filteredOptions = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return enrichedOptions;
-    return enrichedOptions.filter((o) => {
-      const p = o.purchase;
-      return (
-        o.value.toLowerCase().includes(q) ||
-        (p?.oilName || "").toLowerCase().includes(q) ||
-        (p?.supplier || "").toLowerCase().includes(q) ||
-        (p?.fragranceCode || "").toLowerCase().includes(q)
-      );
-    });
-  }, [enrichedOptions, searchQuery]);
-  const isFiltered = searchQuery.trim() !== "";
-  const handleClose = () => {
-    Keyboard.dismiss();
-    setSearchQuery("");
-    onClose();
-  };
-  const handlePick = (batchNumber) => {
-    onChange(batchNumber);
-    handleClose();
-  };
-  const fmtDate = (d) => {
-    try {
-      return new Date(d + "T00:00:00").toLocaleDateString("en-GB", {
-        day: "2-digit",
-        month: "long",
-        year: "numeric",
-      });
-    } catch {
-      return d;
-    }
-  };
-  return (
-    <View style={{ flex: 1, backgroundColor: T.bg }}>
-      <View style={ps.header}>
-        <TouchableOpacity
-          onPress={handleClose}
-          style={ps.backBtn}
-          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-        >
-          <Text style={ps.backTxt}>← Back</Text>
-        </TouchableOpacity>
-        <Text style={ps.title} numberOfLines={1}>
-          {placeholder}
-        </Text>
-        <View style={{ width: 60 }} />
-      </View>
-      <View style={ps.searchRow}>
-        <TouchableOpacity
-          activeOpacity={1}
-          onPress={() => searchRef.current?.focus()}
-          style={[ps.searchWrap, searchFocused && ps.searchWrapFocused]}
-        >
-          <Ionicons name="search" size={15} color={T.textMuted} />
-          <TextInput
-            ref={searchRef}
-            value={searchQuery}
-            onChangeText={setSearchQuery}
-            placeholder="Search oil, supplier, batch, code…"
-            placeholderTextColor={T.textMuted}
-            autoCorrect={false}
-            autoCapitalize="none"
-            onFocus={() => setSearchFocused(true)}
-            onBlur={() => setSearchFocused(false)}
-            style={ps.searchInput}
-            returnKeyType="search"
-            onSubmitEditing={() => Keyboard.dismiss()}
-          />
-          {searchQuery.length > 0 && (
-            <TouchableOpacity
-              onPress={() => {
-                setSearchQuery("");
-                searchRef.current?.focus();
-              }}
-              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-            >
-              <View style={ps.clearCircle}>
-                <Ionicons name="close" size={9} color={T.textSub} />
-              </View>
-            </TouchableOpacity>
-          )}
-        </TouchableOpacity>
-        {searchFocused && (
-          <TouchableOpacity
-            onPress={() => {
-              Keyboard.dismiss();
-              setSearchFocused(false);
-            }}
-            style={ps.doneBtn}
-          >
-            <Text style={ps.doneTxt}>Done</Text>
-          </TouchableOpacity>
-        )}
-      </View>
-      {isFiltered && (
-        <Text style={ps.resultCount}>
-          {filteredOptions.length > 0
-            ? `${filteredOptions.length} of ${enrichedOptions.length} batch${filteredOptions.length !== 1 ? "es" : ""}`
-            : "No matches"}
-        </Text>
-      )}
-      {isFiltered && filteredOptions.length === 0 && (
-        <View style={styles.noResultsWrap}>
-          <Ionicons
-            name="search"
-            size={28}
-            color={T.textMuted}
-            style={{ marginBottom: 8 }}
-          />
-          <Text style={styles.noResultsTitle}>
-            No matches for "{searchQuery}"
-          </Text>
-          <Text style={styles.noResultsHint}>
-            Try oil name, supplier, batch# or fragrance code
-          </Text>
-        </View>
-      )}
-      <FlatList
-        data={filteredOptions}
-        keyExtractor={(item) => item.value}
-        keyboardShouldPersistTaps="handled"
-        keyboardDismissMode="on-drag"
-        contentContainerStyle={{ padding: 12, paddingBottom: 40, gap: 8 }}
-        renderItem={({ item }) => {
-          const isSelected = item.value === value;
-          const p = item.purchase;
-          const remaining = item.remainingKg;
-          const isLow = remaining !== null && remaining < 0.5;
-          const isEmpty = remaining !== null && remaining <= 0;
-          return (
-            <TouchableOpacity
-              onPress={() => handlePick(item.value)}
-              activeOpacity={0.7}
-              style={[
-                styles.batchCard,
-                isSelected && styles.batchCardSel,
-                isEmpty && styles.batchCardEmpty,
-              ]}
-            >
-              <View style={styles.batchCardTopRow}>
-                <Text
-                  style={[styles.batchCardOil, isSelected && { color: T.gold }]}
-                  numberOfLines={1}
-                >
-                  {p ? p.oilName.toUpperCase() : item.value}
-                </Text>
-                {isSelected && (
-                  <View style={styles.checkBadge}>
-                    <Ionicons name="checkmark" size={10} color="#fff" />
-                  </View>
-                )}
-              </View>
-              {p?.supplier ? (
-                <Text style={styles.batchCardSupplier} numberOfLines={1}>
-                  {p.supplier.toUpperCase()}
-                </Text>
-              ) : null}
-              {p?.date ? (
-                <Text style={styles.batchCardDate} numberOfLines={1}>
-                  {fmtDate(p.date)}
-                </Text>
-              ) : null}
-              <View style={styles.batchCardMetaRow}>
-                <View style={styles.batchCardBadge}>
-                  <Text style={styles.batchCardBadgeTxt}>
-                    Batch# {item.value}
-                  </Text>
-                </View>
-                {p?.fragranceCode ? (
-                  <View
-                    style={[styles.batchCardBadge, styles.batchCardCodeBadge]}
-                  >
-                    <Text style={[styles.batchCardBadgeTxt, { color: T.gold }]}>
-                      Frag. Code# {p.fragranceCode.toUpperCase()}
-                    </Text>
-                  </View>
-                ) : null}
-                {remaining !== null && (
-                  <View
-                    style={[
-                      styles.batchCardStockPill,
-                      isEmpty
-                        ? styles.batchStockEmpty
-                        : isLow
-                          ? styles.batchStockLow
-                          : styles.batchStockOk,
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.batchCardStockTxt,
-                        { color: isEmpty ? T.red : isLow ? T.amber : T.green },
-                      ]}
-                    >
-                      {isEmpty ? "Out of stock" : `${fmtKg(remaining)} left`}
-                    </Text>
-                  </View>
-                )}
-              </View>
-            </TouchableOpacity>
-          );
-        }}
-      />
-    </View>
-  );
-}
-
 function StockSummaryBanner({ available, using, overStock }) {
   if (available === null || using === null) return null;
   const left = parseFloat(available) - parseFloat(using);
@@ -1525,7 +1327,20 @@ function UsageDetailModal({
   };
   const rows = [
     { label: "Date", value: fmtDate(record.date) },
-    { label: "Batch Number", value: record.batchNumber },
+    {
+      label:
+        isAllocatedUsage(record) && record.allocations.length > 1
+          ? "Batches (FIFO)"
+          : "Batch Number",
+      value: getUsageBatchNumbers(record).join(", ") || "—",
+    },
+    // Batch-level breakdown for FIFO records (audit trail)
+    ...(isAllocatedUsage(record)
+      ? record.allocations.map((a, i) => ({
+          label: `FIFO ${i + 1} · Batch# ${a.batchNumber}`,
+          value: fmtKg(a.quantity),
+        }))
+      : []),
     { label: "Oil Name", value: record.oilName.toUpperCase() },
     { label: "Supplier", value: record.supplier.toUpperCase() },
     ...(record.fragranceCode
@@ -1562,8 +1377,7 @@ function UsageDetailModal({
             <View style={{ flex: 1 }}>
               <Text style={det.title}>{record.oilName.toUpperCase()}</Text>
               <Text style={det.sub}>
-                Batch# {record.batchNumber.toUpperCase()} ·{" "}
-                {record.supplier.toUpperCase()}
+                {describeUsageBatches(record)} · {record.supplier.toUpperCase()}
               </Text>
             </View>
             <TouchableOpacity onPress={onClose} style={{ padding: 4 }}>
@@ -1723,10 +1537,11 @@ const det = StyleSheet.create({
 export default function UsageScreen({ highlightedId }) {
   const { user, initials, displayName, isMaster } = useAuth();
   const { data: purchases } = useCollection("purchases", "createdAt");
+  // `add` is no longer used here: new usage is written by the FIFO
+  // transaction in services/inventory/inventoryService.
   const {
     data: usage,
     loading,
-    add,
     update,
     remove,
   } = useCollection("usage", "createdAt");
@@ -1756,7 +1571,7 @@ export default function UsageScreen({ highlightedId }) {
   const [detailRec, setDetailRec] = useState(null);
   const [showExport, setShowExport] = useState(false);
   const [activePicker, setActivePicker] = useState(null);
-  const [activeBatchPicker, setActiveBatchPicker] = useState(null);
+  const [activeStockPicker, setActiveStockPicker] = useState(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchFocused, setSearchFocused] = useState(false);
   const listSearchRef = useRef(null);
@@ -1803,6 +1618,15 @@ export default function UsageScreen({ highlightedId }) {
     setForm({
       date: record.date ?? "",
       batchNumber: record.batchNumber ?? "",
+      // FIFO records re-select their virtual parent; legacy records stay
+      // bound to their single batch (groupKey empty).
+      groupKey: isAllocatedUsage(record)
+        ? (inventoryGroups.find((g) =>
+            g.batches.some((b) =>
+              record.allocations.some((a) => a.purchaseId === b.id),
+            ),
+          )?.key ?? getGroupKey(record))
+        : "",
       oilName: record.oilName ?? "",
       supplier: record.supplier ?? "",
       client: record.client ?? "",
@@ -1836,7 +1660,12 @@ export default function UsageScreen({ highlightedId }) {
           style: "destructive",
           onPress: async () => {
             try {
-              await remove(record.id);
+              if (isAllocatedUsage(record)) {
+                // Releases the FIFO allocations back to their batches atomically.
+                await deleteFifoUsage({ usageId: record.id });
+              } else {
+                await remove(record.id);
+              }
               showToast("Record deleted");
             } catch {
               showToast("Failed to delete", "error");
@@ -1847,28 +1676,31 @@ export default function UsageScreen({ highlightedId }) {
     );
   };
 
-  const handleBatchSelect = (batchNumber) => {
-    const p = purchases.find((p) => p.batchNumber === batchNumber);
+  // Selecting an oil + supplier (virtual parent). Which batch(es) get consumed
+  // is decided by FIFO when saving — never picked manually.
+  const handleGroupSelect = (groupKey, group) => {
     setForm((f) => {
-      const isDifferentBatch = f.batchNumber !== batchNumber;
+      const isDifferentGroup = f.groupKey !== groupKey;
       let newDate = f.date;
-      if (isDifferentBatch && f.date) {
+      if (isDifferentGroup && f.date) {
         newDate = "";
-        showToast("Date reset due to batch change", "error");
+        showToast("Date reset due to oil change", "error");
       }
-      if (p?.date && newDate && newDate < p.date) {
+      const oldest = group?.oldestPurchaseDate;
+      if (oldest && newDate && newDate < oldest) {
         newDate = "";
         showToast(
-          `Date reset. Cannot be before purchase date (${fmtDisplay(p.date)})`,
+          `Date reset. Cannot be before first purchase date (${fmtDisplay(oldest)})`,
           "error",
         );
       }
       return {
         ...f,
-        batchNumber,
-        oilName: p?.oilName || "",
-        supplier: p?.supplier || "",
-        fragranceCode: p?.fragranceCode ?? f.fragranceCode,
+        groupKey,
+        batchNumber: "", // filled by the FIFO service on save
+        oilName: group?.oilName || "",
+        supplier: group?.supplier || "",
+        fragranceCode: group?.fragranceCode || f.fragranceCode,
         date: newDate,
       };
     });
@@ -1882,15 +1714,78 @@ export default function UsageScreen({ highlightedId }) {
       : null;
   }, [form.qtyPerBottle, form.noOfBottles]);
 
+  // ── Stock context ─────────────────────────────────────────────────────────
+  // Virtual parents (oil + supplier) with FIFO-ordered batches, computed from
+  // the live purchases/usage snapshots. Read-only — nothing is written here.
+  const inventoryGroups = useMemo(
+    () => buildInventoryGroups(purchases, usage),
+    [purchases, usage],
+  );
+  const editingRecord = useMemo(
+    () => (editingId ? (usage.find((u) => u.id === editingId) ?? null) : null),
+    [usage, editingId],
+  );
+  // Historical records were bound to one batch and keep that behaviour.
+  const isLegacyEdit = !!editingRecord && !isAllocatedUsage(editingRecord);
+  const selectedGroup = useMemo(
+    () => inventoryGroups.find((g) => g.key === form.groupKey) ?? null,
+    [inventoryGroups, form.groupKey],
+  );
+
+  // Batches FIFO may draw from for the current form: same group, purchased on
+  // or before the usage date. When editing a FIFO record its own allocation is
+  // credited back so that stock counts as available again.
+  const fifoBatches = useMemo(() => {
+    if (!selectedGroup) return [];
+    let batches = selectedGroup.batches;
+    if (editingRecord && isAllocatedUsage(editingRecord)) {
+      const credit = new Map();
+      editingRecord.allocations.forEach((a) =>
+        credit.set(
+          a.purchaseId,
+          (credit.get(a.purchaseId) ?? 0) + Number(a.quantity ?? 0),
+        ),
+      );
+      batches = batches.map((b) =>
+        credit.has(b.id)
+          ? { ...b, remaining: b.remaining + credit.get(b.id) }
+          : b,
+      );
+    }
+    return eligibleBatchesForDate(batches, form.date || null);
+  }, [selectedGroup, editingRecord, form.date]);
+
   const remainingStock = useMemo(() => {
-    if (!form.batchNumber) return null;
-    const purchase = purchases.find((p) => p.batchNumber === form.batchNumber);
-    if (!purchase) return null;
-    const alreadyUsed = usage
-      .filter((u) => u.batchNumber === form.batchNumber && u.id !== editingId)
-      .reduce((s, u) => s + (u.totalOilUsed || 0), 0);
-    return (purchase.quantityPurchased - alreadyUsed).toFixed(2);
-  }, [form.batchNumber, purchases, usage, editingId]);
+    if (isLegacyEdit) {
+      // Legacy path: single batch, this record's own usage excluded.
+      const purchase = purchases.find(
+        (p) => p.batchNumber === form.batchNumber,
+      );
+      if (!purchase) return null;
+      const legacyUsed = computeLegacyUsedByBatchNumber(usage, {
+        excludeUsageId: editingId,
+      });
+      return getPurchaseStock(purchase, legacyUsed).remaining.toFixed(2);
+    }
+    if (!selectedGroup) return null;
+    return fifoBatches
+      .reduce((s, b) => s + Math.max(0, b.remaining), 0)
+      .toFixed(2);
+  }, [
+    isLegacyEdit,
+    purchases,
+    usage,
+    editingId,
+    form.batchNumber,
+    selectedGroup,
+    fifoBatches,
+  ]);
+
+  // Live FIFO preview — the same pure algorithm the transaction runs on commit.
+  const fifoPreview = useMemo(() => {
+    if (isLegacyEdit || !selectedGroup || !totalOilUsed) return null;
+    return allocateFifo(fifoBatches, parseFloat(totalOilUsed));
+  }, [isLegacyEdit, selectedGroup, fifoBatches, totalOilUsed]);
 
   const sortedUsage = useMemo(
     () =>
@@ -1908,7 +1803,7 @@ export default function UsageScreen({ highlightedId }) {
       (u) =>
         (u.oilName || "").toLowerCase().includes(q) ||
         (u.supplier || "").toLowerCase().includes(q) ||
-        (u.batchNumber || "").toLowerCase().includes(q) ||
+        getUsageBatchNumbers(u).some((b) => b.toLowerCase().includes(q)) ||
         (u.client || "").toLowerCase().includes(q) ||
         (u.variantName || "").toLowerCase().includes(q) ||
         (u.category || "").toLowerCase().includes(q) ||
@@ -1917,16 +1812,21 @@ export default function UsageScreen({ highlightedId }) {
     );
   }, [sortedUsage, searchQuery]);
 
-  const overStock = !!(
-    totalOilUsed &&
-    remainingStock !== null &&
-    parseFloat(totalOilUsed) > parseFloat(remainingStock)
-  );
+  const overStock = isLegacyEdit
+    ? !!(
+        totalOilUsed &&
+        remainingStock !== null &&
+        parseFloat(totalOilUsed) > parseFloat(remainingStock)
+      )
+    : !!(
+        fifoPreview &&
+        !fifoPreview.ok &&
+        fifoPreview.reason === "INSUFFICIENT_STOCK"
+      );
 
   const submit = async () => {
     const {
       date,
-      batchNumber,
       client,
       category,
       variantName,
@@ -1934,9 +1834,10 @@ export default function UsageScreen({ highlightedId }) {
       qtyPerBottle,
       noOfBottles,
     } = form;
+    const hasSource = isLegacyEdit ? !!form.batchNumber : !!form.groupKey;
     if (
       !date ||
-      !batchNumber ||
+      !hasSource ||
       !client ||
       !category ||
       !variantName ||
@@ -1947,12 +1848,31 @@ export default function UsageScreen({ highlightedId }) {
       showToast("All required fields must be filled", "error");
       return;
     }
-    const selectedPurchase = purchases.find(
-      (p) => p.batchNumber === form.batchNumber,
-    );
-    if (selectedPurchase?.date && date < selectedPurchase.date) {
+    const requiredKg = parseFloat(totalOilUsed);
+    if (!Number.isFinite(requiredKg) || requiredKg <= 0) {
+      showToast("Total oil used must be greater than zero", "error");
+      return;
+    }
+    if (isLegacyEdit) {
+      const selectedPurchase = purchases.find(
+        (p) => p.batchNumber === form.batchNumber,
+      );
+      if (selectedPurchase?.date && date < selectedPurchase.date) {
+        showToast(
+          `Date cannot be before the purchase date (${fmtDisplay(selectedPurchase.date)})`,
+          "error",
+        );
+        return;
+      }
+    } else if (!selectedGroup) {
+      showToast("Selected oil is no longer available", "error");
+      return;
+    } else if (
+      selectedGroup.oldestPurchaseDate &&
+      date < selectedGroup.oldestPurchaseDate
+    ) {
       showToast(
-        `Date cannot be before the purchase date (${fmtDisplay(selectedPurchase.date)})`,
+        `Date cannot be before the first purchase date (${fmtDisplay(selectedGroup.oldestPurchaseDate)})`,
         "error",
       );
       return;
@@ -1960,7 +1880,7 @@ export default function UsageScreen({ highlightedId }) {
     if (overStock) {
       Alert.alert(
         "Insufficient Stock",
-        `You need ${fmtKg(totalOilUsed)} but only ${fmtKg(remainingStock)} is available for ${form.oilName} (${batchNumber}).`,
+        `You need ${fmtKg(totalOilUsed)} but only ${fmtKg(remainingStock)} is available for ${form.oilName} (${isLegacyEdit ? form.batchNumber : form.supplier}).`,
         [{ text: "OK" }],
       );
       return;
@@ -1969,7 +1889,6 @@ export default function UsageScreen({ highlightedId }) {
     try {
       const payload = {
         date,
-        batchNumber: form.batchNumber,
         oilName: form.oilName,
         supplier: form.supplier,
         client: client.trim(),
@@ -1978,47 +1897,90 @@ export default function UsageScreen({ highlightedId }) {
         size: parseFloat(size),
         qtyPerBottle: parseFloat(qtyPerBottle),
         noOfBottles: parseFloat(noOfBottles),
-        totalOilUsed: parseFloat(totalOilUsed),
+        totalOilUsed: requiredKg,
         fragranceCode: form.fragranceCode.trim(),
         remarks: form.remarks ?? "",
       };
-      if (editingId) {
+      if (isLegacyEdit) {
+        // Historical single-batch record: unchanged behaviour.
         await update(editingId, {
           ...payload,
+          batchNumber: form.batchNumber,
           updatedByInitials: initials,
           updatedByName: displayName,
         });
         showToast("Record updated ✓");
-      } else {
-        await add({
-          ...payload,
-          createdByInitials: initials,
-          createdByName: displayName,
-          createdByUid: user.uid,
+      } else if (editingId) {
+        // FIFO record: release old allocations and re-validate atomically.
+        await updateFifoUsage({
+          usageId: editingId,
+          groupKey: selectedGroup.key,
+          candidatePurchaseIds: selectedGroup.batches.map((b) => b.id),
+          usage,
+          usageDate: date,
+          requiredKg,
+          usagePayload: {
+            ...payload,
+            updatedByInitials: initials,
+            updatedByName: displayName,
+          },
         });
-        showToast("Usage recorded ✓");
+        showToast("Record updated ✓");
+      } else {
+        // New usage: FIFO allocation, purchase counters and the usage doc are
+        // committed in ONE Firestore transaction (all or nothing).
+        const result = await recordFifoUsage({
+          groupKey: selectedGroup.key,
+          candidatePurchaseIds: selectedGroup.batches.map((b) => b.id),
+          usage,
+          usageDate: date,
+          requiredKg,
+          usagePayload: {
+            ...payload,
+            createdByInitials: initials,
+            createdByName: displayName,
+            createdByUid: user.uid,
+          },
+        });
+        const n = result.allocations.length;
+        showToast(
+          n > 1
+            ? `Usage recorded ✓ (FIFO across ${n} batches)`
+            : "Usage recorded ✓",
+        );
       }
       setShowForm(false);
       setForm(EMPTY);
       setEditingId(null);
-    } catch {
-      showToast("Failed to save. Check connection.", "error");
+    } catch (e) {
+      if (isInsufficientStockError(e)) {
+        // Re-validated inside the transaction: someone else may have consumed
+        // this stock a moment ago. Nothing was written.
+        Alert.alert(
+          "Insufficient Stock",
+          `You need ${fmtKg(e.totalRequired)} but only ${fmtKg(e.totalAvailable)} is available for ${form.oilName} (${form.supplier}). Nothing was saved.`,
+          [{ text: "OK" }],
+        );
+      } else if (
+        e?.code === "NO_BATCHES" ||
+        e?.code === "NOT_FOUND" ||
+        e?.code === "NOT_ALLOCATED" ||
+        e?.code === "INVALID_QUANTITY"
+      ) {
+        showToast(e.message, "error");
+      } else {
+        showToast("Failed to save. Check connection.", "error");
+      }
     } finally {
       setSaving(false);
     }
   };
 
-  const batchOptions = useMemo(() => {
-    const availablePurchases = purchases.filter((p) => {
-      const used = usage
-        .filter((u) => u.batchNumber === p.batchNumber)
-        .reduce((s, u) => s + (u.totalOilUsed || 0), 0);
-      return p.quantityPurchased - used > 0;
-    });
-    return availablePurchases
-      .sort((a, b) => a.oilName.localeCompare(b.oilName))
-      .map((p) => ({ value: p.batchNumber, label: p.batchNumber }));
-  }, [purchases, usage]);
+  // Oils (virtual parents) that still have stock — the picker's options.
+  const stockPickerGroups = useMemo(
+    () => inventoryGroups.filter((g) => g.totalRemaining > 0),
+    [inventoryGroups],
+  );
 
   const fmtDisplay = (d) => {
     if (!d) return "";
@@ -2200,7 +2162,7 @@ export default function UsageScreen({ highlightedId }) {
                       </View>
                     ) : null}
                     <Text style={styles.meta}>{u.supplier.toUpperCase()}</Text>
-                    <Text style={styles.meta}>Batch# {u.batchNumber}</Text>
+                    <Text style={styles.meta}>{describeUsageBatches(u)}</Text>
                     <Text style={styles.dateText}>{fmtDisplay(u.date)}</Text>
                   </View>
                   <View style={styles.rightCol}>
@@ -2267,9 +2229,9 @@ export default function UsageScreen({ highlightedId }) {
         animationType="slide"
         transparent
         onRequestClose={() => {
-          if (activePicker || activeBatchPicker) {
+          if (activePicker || activeStockPicker) {
             setActivePicker(null);
-            setActiveBatchPicker(null);
+            setActiveStockPicker(null);
           } else {
             setShowForm(false);
           }
@@ -2279,7 +2241,7 @@ export default function UsageScreen({ highlightedId }) {
           <View
             style={[
               styles.sheet,
-              (activePicker || activeBatchPicker) && { padding: 0 },
+              (activePicker || activeStockPicker) && { padding: 0 },
             ]}
           >
             {activePicker ? (
@@ -2287,10 +2249,10 @@ export default function UsageScreen({ highlightedId }) {
                 config={activePicker}
                 onClose={() => setActivePicker(null)}
               />
-            ) : activeBatchPicker ? (
-              <BatchPickerScreen
-                config={activeBatchPicker}
-                onClose={() => setActiveBatchPicker(null)}
+            ) : activeStockPicker ? (
+              <StockPickerScreen
+                config={activeStockPicker}
+                onClose={() => setActiveStockPicker(null)}
               />
             ) : (
               <>
@@ -2317,8 +2279,8 @@ export default function UsageScreen({ highlightedId }) {
                   <Field label="Date" required>
                     <TouchableOpacity
                       onPress={() => {
-                        if (!form.batchNumber) {
-                          showToast("Select batch first", "error");
+                        if (!form.groupKey && !form.batchNumber) {
+                          showToast("Select an oil first", "error");
                           return;
                         }
                         setShowCal((v) => !v);
@@ -2350,51 +2312,85 @@ export default function UsageScreen({ highlightedId }) {
                           setShowCal(false);
                         }}
                         minDate={
-                          purchases.find(
-                            (p) => p.batchNumber === form.batchNumber,
-                          )?.date ?? undefined
+                          isLegacyEdit
+                            ? (selectedPurchase?.date ?? undefined)
+                            : (selectedGroup?.oldestPurchaseDate ?? undefined)
                         }
                       />
                     )}
                   </Field>
 
-                  <Field label="Batch Number" required>
+                  <Field
+                    label={isLegacyEdit ? "Batch Number" : "Oil / Supplier"}
+                    required
+                  >
                     <TouchableOpacity
-                      onPress={() =>
-                        setActiveBatchPicker({
-                          value: form.batchNumber,
-                          onChange: handleBatchSelect,
-                          options: batchOptions,
-                          purchases,
-                          usage,
-                          placeholder: "Select a batch",
-                        })
-                      }
+                      onPress={() => {
+                        if (isLegacyEdit) {
+                          showToast(
+                            "Historical record — its batch cannot be changed",
+                            "error",
+                          );
+                          return;
+                        }
+                        setActiveStockPicker({
+                          value: form.groupKey,
+                          onChange: handleGroupSelect,
+                          groups: stockPickerGroups,
+                          placeholder: "Select an oil",
+                        });
+                      }}
                       style={styles.pickerTrigger}
                       activeOpacity={0.7}
                     >
-                      {form.batchNumber && selectedPurchase ? (
+                      {isLegacyEdit ? (
                         <View style={{ flex: 1 }}>
                           <Text
                             style={styles.batchTriggerOil}
                             numberOfLines={1}
                           >
-                            {selectedPurchase.oilName.toUpperCase()}
+                            {(selectedPurchase?.oilName ?? form.oilName).toUpperCase()}
                           </Text>
                           <Text
                             style={styles.batchTriggerMeta}
                             numberOfLines={1}
                           >
-                            {selectedPurchase.supplier.toUpperCase()} · Batch#{" "}
+                            {(selectedPurchase?.supplier ?? form.supplier).toUpperCase()} · Batch#{" "}
                             {form.batchNumber}
                           </Text>
-                          {selectedPurchase.fragranceCode ? (
+                          {selectedPurchase?.fragranceCode ? (
                             <Text
                               style={styles.batchTriggerCode}
                               numberOfLines={1}
                             >
                               Frag. Code#{" "}
                               {selectedPurchase.fragranceCode.toUpperCase()}
+                            </Text>
+                          ) : null}
+                        </View>
+                      ) : selectedGroup ? (
+                        <View style={{ flex: 1 }}>
+                          <Text
+                            style={styles.batchTriggerOil}
+                            numberOfLines={1}
+                          >
+                            {selectedGroup.oilName.toUpperCase()}
+                          </Text>
+                          <Text
+                            style={styles.batchTriggerMeta}
+                            numberOfLines={1}
+                          >
+                            {selectedGroup.supplier.toUpperCase()} ·{" "}
+                            {selectedGroup.batchCount} batch
+                            {selectedGroup.batchCount !== 1 ? "es" : ""} · FIFO
+                          </Text>
+                          {selectedGroup.fragranceCode ? (
+                            <Text
+                              style={styles.batchTriggerCode}
+                              numberOfLines={1}
+                            >
+                              Frag. Code#{" "}
+                              {selectedGroup.fragranceCode.toUpperCase()}
                             </Text>
                           ) : null}
                         </View>
@@ -2405,7 +2401,7 @@ export default function UsageScreen({ highlightedId }) {
                             { color: T.textMuted },
                           ]}
                         >
-                          Select a batch
+                          Select an oil
                         </Text>
                       )}
                       <Ionicons
@@ -2441,8 +2437,18 @@ export default function UsageScreen({ highlightedId }) {
                         ]}
                       >
                         {parseFloat(remainingStock) <= 0
-                          ? `No stock left for ${form.oilName}`
-                          : `${fmtKg(remainingStock)} available — ${form.oilName}`}
+                          ? `No stock left for ${form.oilName}${
+                              !isLegacyEdit &&
+                              form.date &&
+                              (selectedGroup?.totalRemaining ?? 0) > 0
+                                ? " on the selected date"
+                                : ""
+                            }`
+                          : `${fmtKg(remainingStock)} available — ${form.oilName}${
+                              !isLegacyEdit
+                                ? ` · ${fifoBatches.filter((b) => b.remaining > 0).length} batch${fifoBatches.filter((b) => b.remaining > 0).length !== 1 ? "es" : ""} (FIFO)`
+                                : ""
+                            }`}
                       </Text>
                     </View>
                   )}
@@ -2472,9 +2478,9 @@ export default function UsageScreen({ highlightedId }) {
                       autoCapitalize="characters"
                       editable={
                         !form.fragranceCode ||
-                        !purchases.find(
-                          (p) => p.batchNumber === form.batchNumber,
-                        )?.fragranceCode
+                        !(isLegacyEdit
+                          ? selectedPurchase?.fragranceCode
+                          : selectedGroup?.fragranceCode)
                       }
                     />
                   </Field>
@@ -2652,6 +2658,12 @@ export default function UsageScreen({ highlightedId }) {
                         ) ÷ 1000 = {fmtKg(totalOilUsed)}
                       </Text>
                     </View>
+                  )}
+                  {fifoPreview && (
+                    <FifoAllocationPreview
+                      result={fifoPreview}
+                      batches={fifoBatches}
+                    />
                   )}
                   {totalOilUsed && remainingStock !== null && (
                     <StockSummaryBanner

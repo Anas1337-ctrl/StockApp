@@ -93,59 +93,88 @@ exports.onNewUsage = onDocumentCreated("usage/{usageId}", async (event) => {
 });
 
 // ── Trigger 3: Stock goes Low or Out ─────────────────────────────────────────
-// Fires on every usage write, then re-checks remaining stock
+// Fires on every usage write, then re-checks remaining stock for every batch
+// the usage drew from.
+//
+// Stock arithmetic mirrors src/services/inventory/inventoryStock.js:
+//   remaining = quantityPurchased
+//             − Σ totalOilUsed of LEGACY usage docs (no `allocations`) with the same batchNumber
+//             − purchase.quantityAllocated (FIFO consumption, kept in sync by the app's transaction)
+function isAllocatedUsage(u) {
+  return Array.isArray(u?.allocations) && u.allocations.length > 0;
+}
+
+async function computeRemainingForPurchase(purchaseDoc) {
+  const purchase = purchaseDoc.data();
+  const quantityPurchased = parseFloat(purchase.quantityPurchased ?? 0);
+
+  const legacySnap = await db
+    .collection("usage")
+    .where("batchNumber", "==", purchase.batchNumber)
+    .get();
+  const legacyUsed = legacySnap.docs
+    .filter((d) => !isAllocatedUsage(d.data()))
+    .reduce((sum, d) => sum + parseFloat(d.data().totalOilUsed ?? 0), 0);
+
+  const allocatedUsed = parseFloat(purchase.quantityAllocated ?? 0);
+  return quantityPurchased - legacyUsed - allocatedUsed;
+}
+
 exports.onUsageStockCheck = onDocumentCreated(
   "usage/{usageId}",
   async (event) => {
     const usageData = event.data?.data();
-    if (!usageData?.batchNumber) return;
+    if (!usageData) return;
 
-    // Fetch the purchase for this batch
-    const purchaseSnap = await db
-      .collection("purchases")
-      .where("batchNumber", "==", usageData.batchNumber)
-      .limit(1)
-      .get();
-
-    if (purchaseSnap.empty) return;
-
-    const purchase = purchaseSnap.docs[0].data();
-    const quantityPurchased = parseFloat(purchase.quantityPurchased ?? 0);
-
-    // Sum all usage for this batch
-    const allUsageSnap = await db
-      .collection("usage")
-      .where("batchNumber", "==", usageData.batchNumber)
-      .get();
-
-    const totalUsed = allUsageSnap.docs.reduce(
-      (sum, d) => sum + parseFloat(d.data().totalOilUsed ?? 0),
-      0,
-    );
-
-    const remaining = quantityPurchased - totalUsed;
-
-    let title = null;
-    let body = null;
-
-    if (remaining <= 0) {
-      title = "❌ Out of Stock";
-      body = `${purchase.oilName?.toUpperCase()} (Batch# ${usageData.batchNumber}) is now out of stock`;
-    } else if (remaining <= 2) {
-      title = "⚠️ Low Stock Alert";
-      const fmtRem =
-        remaining < 1
-          ? `${(remaining * 1000).toFixed(0)} g`
-          : `${remaining.toFixed(2)} kg`;
-      body = `${purchase.oilName?.toUpperCase()} (Batch# ${usageData.batchNumber}) — only ${fmtRem} left`;
+    // Which purchase docs did this usage draw from?
+    let purchaseDocs = [];
+    if (isAllocatedUsage(usageData)) {
+      const ids = [
+        ...new Set(
+          usageData.allocations.map((a) => a.purchaseId).filter(Boolean),
+        ),
+      ];
+      const snaps = await Promise.all(
+        ids.map((id) => db.collection("purchases").doc(id).get()),
+      );
+      purchaseDocs = snaps.filter((s) => s.exists);
+    } else if (usageData.batchNumber) {
+      const snap = await db
+        .collection("purchases")
+        .where("batchNumber", "==", usageData.batchNumber)
+        .limit(1)
+        .get();
+      purchaseDocs = snap.docs;
     }
+    if (purchaseDocs.length === 0) return;
 
-    if (title && body) {
-      const tokens = await getAllTokens();
-      await sendPush(tokens, title, body, {
-        tab: "stock",
-        recordId: purchaseSnap.docs[0].id,
-      });
+    let tokens = null;
+    for (const purchaseDoc of purchaseDocs) {
+      const purchase = purchaseDoc.data();
+      const remaining = await computeRemainingForPurchase(purchaseDoc);
+
+      let title = null;
+      let body = null;
+
+      if (remaining <= 0) {
+        title = "❌ Out of Stock";
+        body = `${purchase.oilName?.toUpperCase()} (Batch# ${purchase.batchNumber}) is now out of stock`;
+      } else if (remaining <= 2) {
+        title = "⚠️ Low Stock Alert";
+        const fmtRem =
+          remaining < 1
+            ? `${(remaining * 1000).toFixed(0)} g`
+            : `${remaining.toFixed(2)} kg`;
+        body = `${purchase.oilName?.toUpperCase()} (Batch# ${purchase.batchNumber}) — only ${fmtRem} left`;
+      }
+
+      if (title && body) {
+        tokens = tokens ?? (await getAllTokens());
+        await sendPush(tokens, title, body, {
+          tab: "stock",
+          recordId: purchaseDoc.id,
+        });
+      }
     }
   },
 );
