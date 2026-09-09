@@ -18,7 +18,7 @@
 
 import { collection, doc, runTransaction, serverTimestamp } from "firebase/firestore";
 import { db } from "../../config/firebase.js";
-import { allocateFifo, roundKg } from "./inventoryAllocation.js";
+import { allocateFifo, isWholeBottles, roundKg } from "./inventoryAllocation.js";
 import { eligibleBatchesForDate, getGroupKey } from "./inventoryGrouping.js";
 import {
   computeLegacyUsedByBatchNumber,
@@ -107,6 +107,21 @@ function assertPositiveKg(requiredKg) {
   }
 }
 
+function insufficientFrom(result) {
+  return new InsufficientStockError({
+    totalRequired: result.totalRequired,
+    totalAvailable: result.totalAvailable,
+    shortfall: result.shortfall,
+    reason: result.reason,
+    eligibleBatchCount: result.eligibleBatchCount,
+    wholeBottles: result.wholeBottles,
+    totalRequiredBottles: result.totalRequiredBottles,
+    totalAvailableBottles: result.totalAvailableBottles,
+    shortfallBottles: result.shortfallBottles,
+    skippedPartialBatches: result.skippedPartialBatches,
+  });
+}
+
 // ── public API ───────────────────────────────────────────────────────────────
 
 /**
@@ -119,6 +134,9 @@ function assertPositiveKg(requiredKg) {
  * @param {Array}    args.usage                 live usage docs (for legacy consumption)
  * @param {string}   args.usageDate             "YYYY-MM-DD" — batches purchased after it are not eligible
  * @param {number}   args.requiredKg            kg to consume
+ * @param {number}   [args.bottleKg]            oil per bottle in kg → whole-bottle FIFO (a batch
+ *                                              only supplies complete bottles; leftovers stay)
+ * @param {number}   [args.bottles]             number of bottles required (with bottleKg)
  * @param {object}   args.usagePayload          remaining usage fields (client, category, createdBy…)
  * @returns {Promise<{id:string, allocations:Array}>}
  * @throws {InsufficientStockError} nothing is written when stock is short
@@ -129,6 +147,8 @@ export async function recordFifoUsage({
   usage,
   usageDate,
   requiredKg,
+  bottleKg,
+  bottles,
   usagePayload,
 }) {
   assertPositiveKg(requiredKg);
@@ -143,17 +163,9 @@ export async function recordFifoUsage({
     const fresh = (await readPurchases(tx, ids)).filter((p) => getGroupKey(p) === groupKey);
     // 3–4. FIFO allocate over eligible batches
     const batches = eligibleBatchesForDate(toBatches(fresh, legacyUsed, new Map()), usageDate);
-    const result = allocateFifo(batches, requiredKg);
+    const result = allocateFifo(batches, requiredKg, { bottleKg, bottles });
     // 5–6. verify, abort if short (throwing aborts the transaction — nothing is written)
-    if (!result.ok) {
-      throw new InsufficientStockError({
-        totalRequired: result.totalRequired,
-        totalAvailable: result.totalAvailable,
-        shortfall: result.shortfall,
-        reason: result.reason,
-        eligibleBatchCount: result.eligibleBatchCount,
-      });
-    }
+    if (!result.ok) throw insufficientFrom(result);
     // 7. update affected purchases
     for (const a of result.allocations) {
       const b = batches.find((x) => x.id === a.purchaseId);
@@ -188,6 +200,8 @@ export async function updateFifoUsage({
   usage,
   usageDate,
   requiredKg,
+  bottleKg,
+  bottles,
   usagePayload,
 }) {
   assertPositiveKg(requiredKg);
@@ -221,9 +235,15 @@ export async function updateFifoUsage({
 
     const oldTotal = roundKg(existing.allocations.reduce((s, a) => s + toNumber(a.quantity), 0));
     const eligibleIds = new Set(eligible.map((b) => b.id));
+    const unit = roundKg(bottleKg);
+    // Keep the original breakdown only for metadata-only edits: same total,
+    // every batch still eligible, and (in whole-bottle mode) every allocation
+    // still a whole number of bottles of the current bottle size.
     const canKeep =
       oldTotal === roundKg(requiredKg) &&
-      existing.allocations.every((a) => eligibleIds.has(a.purchaseId));
+      existing.allocations.every(
+        (a) => eligibleIds.has(a.purchaseId) && isWholeBottles(a.quantity, unit),
+      );
 
     let allocations;
     if (canKeep) {
@@ -232,18 +252,11 @@ export async function updateFifoUsage({
         batchNumber: a.batchNumber ?? null,
         purchaseDate: a.purchaseDate ?? null,
         quantity: roundKg(a.quantity),
+        ...(unit > 0 ? { bottles: Math.round(roundKg(a.quantity) / unit) } : {}),
       }));
     } else {
-      const result = allocateFifo(eligible, requiredKg);
-      if (!result.ok) {
-        throw new InsufficientStockError({
-          totalRequired: result.totalRequired,
-          totalAvailable: result.totalAvailable,
-          shortfall: result.shortfall,
-          reason: result.reason,
-          eligibleBatchCount: result.eligibleBatchCount,
-        });
-      }
+      const result = allocateFifo(eligible, requiredKg, { bottleKg, bottles });
+      if (!result.ok) throw insufficientFrom(result);
       allocations = result.allocations;
     }
 

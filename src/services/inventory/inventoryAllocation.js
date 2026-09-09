@@ -95,44 +95,119 @@ export const ALLOCATION_ERRORS = Object.freeze({
  *
  * @param {Array<{id:string,batchNumber:string,date?:string,createdAt?:any,remaining:number}>} batches
  * @param {number} requiredQty  kilograms required
+ * @param {{bottleKg?: number, bottles?: number}} [options]
+ *   Whole-bottle mode. When `bottleKg` (oil per bottle, in kg) is given, a
+ *   batch only contributes as many COMPLETE bottles as it can fill; any
+ *   leftover that cannot fill a full bottle stays in that batch and the next
+ *   batch in FIFO order supplies the remaining bottles. `bottles` is the
+ *   number of bottles required (derived from requiredQty / bottleKg when
+ *   omitted). Each allocation then also carries `bottles`.
  * @returns {{
  *   ok: boolean,
  *   reason: null | "INVALID_QUANTITY" | "INSUFFICIENT_STOCK",
- *   allocations: Array<{purchaseId:string,batchNumber:string,purchaseDate:string|null,quantity:number}>,
+ *   allocations: Array<{purchaseId:string,batchNumber:string,purchaseDate:string|null,quantity:number,bottles?:number}>,
  *   totalRequired: number,
- *   totalAvailable: number,
+ *   totalAvailable: number,          // kg (in whole-bottle mode: kg of complete bottles)
  *   shortfall: number,
  *   eligibleBatchCount: number,
+ *   wholeBottles: boolean,
+ *   totalRequiredBottles: number|null,
+ *   totalAvailableBottles: number|null,
+ *   shortfallBottles: number|null,
+ *   skippedPartialBatches: number,   // batches with stock but < 1 bottle's worth
  * }}
  *
  * Rules:
  *  • Batches with remaining <= 0 are skipped.
  *  • Batches are consumed strictly in FIFO order (see compareFifo).
+ *  • Whole-bottle mode: a batch that cannot fill one full bottle is skipped.
  *  • If total available < required the result is ok:false with NO allocations
  *    (all-or-nothing — the caller must not persist anything).
  */
-export function allocateFifo(batches, requiredQty) {
+export function allocateFifo(batches, requiredQty, options = {}) {
   const required = roundKg(requiredQty);
+  const bottleKg = roundKg(options?.bottleKg);
+  const wholeBottles = bottleKg > KG_EPSILON;
   const base = {
     allocations: [],
     totalRequired: required,
     totalAvailable: 0,
     shortfall: 0,
     eligibleBatchCount: 0,
+    wholeBottles,
+    totalRequiredBottles: null,
+    totalAvailableBottles: null,
+    shortfallBottles: null,
+    skippedPartialBatches: 0,
   };
 
   if (!Number.isFinite(Number(requiredQty)) || required <= 0) {
     return { ...base, ok: false, reason: ALLOCATION_ERRORS.INVALID_QUANTITY };
   }
 
-  const eligible = sortFifo(
+  const stocked = sortFifo(
     (batches ?? []).filter((b) => roundKg(b?.remaining) > KG_EPSILON),
   );
-  const totalAvailable = roundKg(
-    eligible.reduce((sum, b) => sum + roundKg(b.remaining), 0),
-  );
 
-  if (totalAvailable + KG_EPSILON < required) {
+  // ── Plain kg mode (no bottle size) ────────────────────────────────────────
+  if (!wholeBottles) {
+    const totalAvailable = roundKg(
+      stocked.reduce((sum, b) => sum + roundKg(b.remaining), 0),
+    );
+    if (totalAvailable + KG_EPSILON < required) {
+      return {
+        ...base,
+        ok: false,
+        reason: ALLOCATION_ERRORS.INSUFFICIENT_STOCK,
+        totalAvailable,
+        shortfall: roundKg(required - totalAvailable),
+        eligibleBatchCount: stocked.length,
+      };
+    }
+    const allocations = [];
+    let left = required;
+    for (const batch of stocked) {
+      if (left <= KG_EPSILON) break;
+      const take = roundKg(Math.min(roundKg(batch.remaining), left));
+      if (take <= 0) continue;
+      allocations.push({
+        purchaseId: String(batch.id),
+        batchNumber: batch.batchNumber ?? null,
+        purchaseDate: batch.date ?? null,
+        quantity: take,
+      });
+      left = roundKg(left - take);
+    }
+    return {
+      ...base,
+      ok: true,
+      reason: null,
+      allocations,
+      totalAvailable,
+      eligibleBatchCount: stocked.length,
+    };
+  }
+
+  // ── Whole-bottle mode ─────────────────────────────────────────────────────
+  const requiredBottles =
+    Number.isInteger(options?.bottles) && options.bottles > 0
+      ? options.bottles
+      : Math.round(required / bottleKg);
+  if (requiredBottles <= 0) {
+    return { ...base, ok: false, reason: ALLOCATION_ERRORS.INVALID_QUANTITY };
+  }
+
+  // How many complete bottles each stocked batch can fill.
+  const capacities = stocked.map((b) => ({
+    batch: b,
+    bottles: Math.floor((roundKg(b.remaining) + KG_EPSILON) / bottleKg),
+  }));
+  const eligible = capacities.filter((c) => c.bottles > 0);
+  const skippedPartialBatches = capacities.length - eligible.length;
+  const totalAvailableBottles = eligible.reduce((s, c) => s + c.bottles, 0);
+  const totalAvailable = roundKg(totalAvailableBottles * bottleKg);
+
+  if (totalAvailableBottles < requiredBottles) {
     return {
       ...base,
       ok: false,
@@ -140,22 +215,34 @@ export function allocateFifo(batches, requiredQty) {
       totalAvailable,
       shortfall: roundKg(required - totalAvailable),
       eligibleBatchCount: eligible.length,
+      totalRequiredBottles: requiredBottles,
+      totalAvailableBottles,
+      shortfallBottles: requiredBottles - totalAvailableBottles,
+      skippedPartialBatches,
     };
   }
 
   const allocations = [];
-  let left = required;
-  for (const batch of eligible) {
-    if (left <= KG_EPSILON) break;
-    const take = roundKg(Math.min(roundKg(batch.remaining), left));
-    if (take <= 0) continue;
+  let leftBottles = requiredBottles;
+  let allocatedKg = 0;
+  for (const { batch, bottles } of eligible) {
+    if (leftBottles <= 0) break;
+    const take = Math.min(bottles, leftBottles);
+    leftBottles -= take;
+    // The last allocation absorbs any 1e-6-scale rounding so that the sum of
+    // allocations equals the recorded total exactly.
+    const quantity =
+      leftBottles === 0
+        ? roundKg(required - allocatedKg)
+        : roundKg(take * bottleKg);
+    allocatedKg = roundKg(allocatedKg + quantity);
     allocations.push({
       purchaseId: String(batch.id),
       batchNumber: batch.batchNumber ?? null,
       purchaseDate: batch.date ?? null,
-      quantity: take,
+      quantity,
+      bottles: take,
     });
-    left = roundKg(left - take);
   }
 
   return {
@@ -165,7 +252,19 @@ export function allocateFifo(batches, requiredQty) {
     allocations,
     totalAvailable,
     eligibleBatchCount: eligible.length,
+    totalRequiredBottles: requiredBottles,
+    totalAvailableBottles,
+    shortfallBottles: 0,
+    skippedPartialBatches,
   };
+}
+
+/** True when `quantity` kg is a whole number of bottles of `bottleKg`. */
+export function isWholeBottles(quantity, bottleKg) {
+  const unit = roundKg(bottleKg);
+  if (unit <= KG_EPSILON) return true;
+  const n = roundKg(quantity) / unit;
+  return Math.abs(n - Math.round(n)) < 1e-6;
 }
 
 /**

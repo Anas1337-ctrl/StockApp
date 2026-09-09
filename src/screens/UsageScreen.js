@@ -38,7 +38,10 @@ import {
   describeAllocationsForCsv,
   describeUsageBatches,
 } from "../components/inventory/inventoryFormat";
-import { allocateFifo } from "../services/inventory/inventoryAllocation";
+import {
+  allocateFifo,
+  roundKg,
+} from "../services/inventory/inventoryAllocation";
 import {
   buildInventoryGroups,
   eligibleBatchesForDate,
@@ -1706,12 +1709,24 @@ export default function UsageScreen({ highlightedId }) {
     });
   };
 
+  // Exact kg (grams × bottles ÷ 1000, rounded to 1 mg) so whole-bottle FIFO
+  // allocation lines up with the bottle size. Display still uses fmtKg.
   const totalOilUsed = useMemo(() => {
     const qty = parseFloat(form.qtyPerBottle);
     const bottles = parseFloat(form.noOfBottles);
     return !isNaN(qty) && !isNaN(bottles) && qty > 0 && bottles > 0
-      ? ((qty * bottles) / 1000).toFixed(2)
+      ? String(roundKg((qty * bottles) / 1000))
       : null;
+  }, [form.qtyPerBottle, form.noOfBottles]);
+
+  // Whole-bottle FIFO options: a batch only supplies complete bottles of this
+  // size; what is left in it goes to a later usage. Only valid for a whole
+  // number of bottles.
+  const fifoOptions = useMemo(() => {
+    const qty = parseFloat(form.qtyPerBottle);
+    const bottles = parseFloat(form.noOfBottles);
+    if (!(qty > 0) || !Number.isInteger(bottles) || bottles <= 0) return null;
+    return { bottleKg: roundKg(qty / 1000), bottles };
   }, [form.qtyPerBottle, form.noOfBottles]);
 
   // ── Stock context ─────────────────────────────────────────────────────────
@@ -1784,8 +1799,12 @@ export default function UsageScreen({ highlightedId }) {
   // Live FIFO preview — the same pure algorithm the transaction runs on commit.
   const fifoPreview = useMemo(() => {
     if (isLegacyEdit || !selectedGroup || !totalOilUsed) return null;
-    return allocateFifo(fifoBatches, parseFloat(totalOilUsed));
-  }, [isLegacyEdit, selectedGroup, fifoBatches, totalOilUsed]);
+    return allocateFifo(
+      fifoBatches,
+      parseFloat(totalOilUsed),
+      fifoOptions ?? {},
+    );
+  }, [isLegacyEdit, selectedGroup, fifoBatches, totalOilUsed, fifoOptions]);
 
   const sortedUsage = useMemo(
     () =>
@@ -1853,6 +1872,10 @@ export default function UsageScreen({ highlightedId }) {
       showToast("Total oil used must be greater than zero", "error");
       return;
     }
+    if (!isLegacyEdit && !fifoOptions) {
+      showToast("Number of bottles must be a whole number", "error");
+      return;
+    }
     if (isLegacyEdit) {
       const selectedPurchase = purchases.find(
         (p) => p.batchNumber === form.batchNumber,
@@ -1878,11 +1901,11 @@ export default function UsageScreen({ highlightedId }) {
       return;
     }
     if (overStock) {
-      Alert.alert(
-        "Insufficient Stock",
-        `You need ${fmtKg(totalOilUsed)} but only ${fmtKg(remainingStock)} is available for ${form.oilName} (${isLegacyEdit ? form.batchNumber : form.supplier}).`,
-        [{ text: "OK" }],
-      );
+      const msg =
+        !isLegacyEdit && fifoPreview?.wholeBottles
+          ? `You need ${fifoPreview.totalRequiredBottles} bottles (${fmtKg(totalOilUsed)}) but only ${fifoPreview.totalAvailableBottles} complete bottle${fifoPreview.totalAvailableBottles === 1 ? "" : "s"} (${fmtKg(fifoPreview.totalAvailable)}) can be filled from ${form.oilName} (${form.supplier}). Leftover oil that cannot fill a full bottle is not used.`
+          : `You need ${fmtKg(totalOilUsed)} but only ${fmtKg(remainingStock)} is available for ${form.oilName} (${isLegacyEdit ? form.batchNumber : form.supplier}).`;
+      Alert.alert("Insufficient Stock", msg, [{ text: "OK" }]);
       return;
     }
     setSaving(true);
@@ -1919,6 +1942,7 @@ export default function UsageScreen({ highlightedId }) {
           usage,
           usageDate: date,
           requiredKg,
+          ...fifoOptions,
           usagePayload: {
             ...payload,
             updatedByInitials: initials,
@@ -1935,6 +1959,7 @@ export default function UsageScreen({ highlightedId }) {
           usage,
           usageDate: date,
           requiredKg,
+          ...fifoOptions,
           usagePayload: {
             ...payload,
             createdByInitials: initials,
@@ -1958,7 +1983,9 @@ export default function UsageScreen({ highlightedId }) {
         // this stock a moment ago. Nothing was written.
         Alert.alert(
           "Insufficient Stock",
-          `You need ${fmtKg(e.totalRequired)} but only ${fmtKg(e.totalAvailable)} is available for ${form.oilName} (${form.supplier}). Nothing was saved.`,
+          e.wholeBottles
+            ? `You need ${e.totalRequiredBottles} bottles (${fmtKg(e.totalRequired)}) but only ${e.totalAvailableBottles} complete bottle${e.totalAvailableBottles === 1 ? "" : "s"} (${fmtKg(e.totalAvailable)}) can be filled from ${form.oilName} (${form.supplier}). Nothing was saved.`
+            : `You need ${fmtKg(e.totalRequired)} but only ${fmtKg(e.totalAvailable)} is available for ${form.oilName} (${form.supplier}). Nothing was saved.`,
           [{ text: "OK" }],
         );
       } else if (

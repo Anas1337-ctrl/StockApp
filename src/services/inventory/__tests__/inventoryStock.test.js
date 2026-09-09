@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
+  bottlesFromKg,
   computeLegacyUsedByBatchNumber,
   getPurchaseStock,
   getUsageBatchNumbers,
@@ -74,5 +75,47 @@ describe("inventoryStock", () => {
     );
     assert.equal(getUsageQuantityForPurchase(fifo, p1), 0);
     assert.equal(getUsageQuantityForPurchase(fifo, p2), 2);
+  });
+});
+
+describe("bottles per batch (FIFO split)", () => {
+  test("350 g drawn from a batch at 50 g/bottle → 7 bottles of the record's 40", () => {
+    const p1 = { id: "p1", batchNumber: "LW-1", quantityPurchased: 0.35 };
+    const p2 = { id: "p2", batchNumber: "LW-2", quantityPurchased: 5 };
+    const fifo = {
+      id: "u",
+      batchNumber: "LW-1",
+      size: 250,
+      qtyPerBottle: 50,
+      noOfBottles: 40,
+      totalOilUsed: 2,
+      allocations: [
+        { purchaseId: "p1", batchNumber: "LW-1", quantity: 0.35 },
+        { purchaseId: "p2", batchNumber: "LW-2", quantity: 1.65 },
+      ],
+    };
+    const [fromP1] = usageRecordsForPurchase(p1, [fifo]);
+    assert.equal(fromP1.quantityFromBatch, 0.35);
+    assert.equal(fromP1.bottlesFromBatch, 7);
+    const [fromP2] = usageRecordsForPurchase(p2, [fifo]);
+    assert.equal(fromP2.quantityFromBatch, 1.65);
+    assert.equal(fromP2.bottlesFromBatch, 33);
+    assert.equal(fromP1.bottlesFromBatch + fromP2.bottlesFromBatch, fifo.noOfBottles);
+    // the stored record is untouched
+    assert.equal(fifo.noOfBottles, 40);
+  });
+
+  test("legacy record: bottles from batch equal the record's bottles", () => {
+    const p = { id: "p", batchNumber: "B", quantityPurchased: 3 };
+    const legacy = { id: "l", batchNumber: "B", qtyPerBottle: 15, noOfBottles: 10, totalOilUsed: 0.15 };
+    const [r] = usageRecordsForPurchase(p, [legacy]);
+    assert.equal(r.bottlesFromBatch, 10);
+  });
+
+  test("bottlesFromKg handles fractions and missing qtyPerBottle", () => {
+    assert.equal(bottlesFromKg(0.325, 50), 6.5);
+    assert.equal(bottlesFromKg(1, 0), null);
+    assert.equal(bottlesFromKg(1, undefined), null);
+    assert.equal(bottlesFromKg("0.1", "20"), 5);
   });
 });

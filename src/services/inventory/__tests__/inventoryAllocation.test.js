@@ -6,6 +6,8 @@ import {
   allocateFifo,
   applyAllocations,
   compareFifo,
+  isWholeBottles,
+  roundKg,
   sortFifo,
   toMillis,
 } from "../inventoryAllocation.js";
@@ -187,5 +189,92 @@ describe("compareFifo / toMillis", () => {
     assert.ok(compareFifo(a, b) < 0);
     assert.ok(compareFifo(b, a) > 0);
     assert.equal(compareFifo(a, { ...a }), 0);
+  });
+});
+
+describe("allocateFifo — whole-bottle mode", () => {
+  const batch = (id, batchNumber, date, remaining) => ({ id, batchNumber, date, remaining });
+  const B50 = { bottleKg: 0.05 }; // 50 g per bottle
+
+  test("350 g batch fills 7 of 40 bottles at 50 g; next batch supplies the other 33", () => {
+    const r = allocateFifo(
+      [batch("p1", "LW-1", "2026-01-01", 0.35), batch("p2", "LW-2", "2026-02-01", 5)],
+      2, // 40 × 50 g
+      { ...B50, bottles: 40 },
+    );
+    assert.equal(r.ok, true);
+    assert.equal(r.wholeBottles, true);
+    assert.deepEqual(
+      r.allocations.map((a) => [a.batchNumber, a.bottles, a.quantity]),
+      [["LW-1", 7, 0.35], ["LW-2", 33, 1.65]],
+    );
+    assert.equal(r.totalRequiredBottles, 40);
+  });
+
+  test("a batch that cannot fill a full bottle is skipped and its leftover stays", () => {
+    const batches = [
+      batch("p1", "A", "2026-01-01", 0.325), // 6 bottles + 25 g leftover
+      batch("p2", "B", "2026-02-01", 0.03), // < 1 bottle → skipped entirely
+      batch("p3", "C", "2026-03-01", 1),
+    ];
+    const r = allocateFifo(batches, 0.5, { ...B50, bottles: 10 });
+    assert.equal(r.ok, true);
+    assert.deepEqual(
+      r.allocations.map((a) => [a.batchNumber, a.bottles, a.quantity]),
+      [["A", 6, 0.3], ["C", 4, 0.2]],
+    );
+    assert.equal(r.skippedPartialBatches, 1);
+    const after = applyAllocations(batches, r.allocations);
+    assert.deepEqual(after.map((b) => [b.batchNumber, b.remaining]), [["A", 0.025], ["B", 0.03], ["C", 0.8]]);
+  });
+
+  test("insufficient in whole bottles even though total kg would be enough", () => {
+    // 0.325 + 0.325 = 0.65 kg ≥ 13 × 50 g, but only 6 + 6 = 12 complete bottles
+    const r = allocateFifo(
+      [batch("p1", "A", "2026-01-01", 0.325), batch("p2", "B", "2026-02-01", 0.325)],
+      0.65,
+      { ...B50, bottles: 13 },
+    );
+    assert.equal(r.ok, false);
+    assert.equal(r.reason, ALLOCATION_ERRORS.INSUFFICIENT_STOCK);
+    assert.deepEqual(r.allocations, []);
+    assert.equal(r.totalAvailableBottles, 12);
+    assert.equal(r.totalAvailable, 0.6);
+    assert.equal(r.shortfallBottles, 1);
+  });
+
+  test("sum of allocations equals the recorded total exactly", () => {
+    const r = allocateFifo(
+      [batch("p1", "A", "2026-01-01", 0.0331), batch("p2", "B", "2026-02-01", 9)],
+      roundKg((0.3 * 777) / 1000), // 777 bottles × 0.3 g
+      { bottleKg: roundKg(0.3 / 1000), bottles: 777 },
+    );
+    assert.equal(r.ok, true);
+    const sum = roundKg(r.allocations.reduce((s, a) => s + a.quantity, 0));
+    assert.equal(sum, roundKg((0.3 * 777) / 1000));
+    assert.equal(r.allocations.reduce((s, a) => s + a.bottles, 0), 777);
+    assert.deepEqual(r.allocations.map((a) => a.bottles), [110, 667]);
+  });
+
+  test("bottles derived from kg when `bottles` is omitted; FIFO order still by date", () => {
+    const r = allocateFifo(
+      [batch("new", "NEW", "2026-09-01", 1), batch("old", "OLD", "2026-01-01", 0.1)],
+      0.15,
+      B50,
+    );
+    assert.deepEqual(r.allocations.map((a) => [a.batchNumber, a.bottles]), [["OLD", 2], ["NEW", 1]]);
+  });
+
+  test("isWholeBottles", () => {
+    assert.equal(isWholeBottles(0.35, 0.05), true);
+    assert.equal(isWholeBottles(0.325, 0.05), false);
+    assert.equal(isWholeBottles(1.65, 0.05), true);
+    assert.equal(isWholeBottles(1.23, 0), true); // no bottle size → not constrained
+  });
+
+  test("plain kg mode is unchanged when no bottle size is given", () => {
+    const r = allocateFifo([batch("p1", "A", "2026-01-01", 0.325)], 0.3);
+    assert.equal(r.wholeBottles, false);
+    assert.deepEqual(r.allocations.map((a) => [a.quantity, a.bottles]), [[0.3, undefined]]);
   });
 });

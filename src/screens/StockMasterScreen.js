@@ -506,6 +506,13 @@ function UsageDetailCard({ record }) {
   const isPartial =
     fromBatch !== null &&
     Math.abs(fromBatch - (record.totalOilUsed ?? 0)) > 1e-6;
+  // Bottles filled from THIS batch (e.g. 350 g at 50 g/bottle → 7 of 40).
+  const bottlesFromBatch =
+    isPartial && typeof record.bottlesFromBatch === "number"
+      ? record.bottlesFromBatch
+      : null;
+  const fmtBottles = (n) =>
+    `${Number.isInteger(n) ? n : n.toFixed(2).replace(/\.?0+$/, "")} ${n === 1 ? "BOTTLE" : "BOTTLES"}`;
 
   const renderTagWithHeading = (heading, value) => {
     if (!value) return null;
@@ -553,12 +560,15 @@ function UsageDetailCard({ record }) {
           "Qty/Bottle",
           record.qtyPerBottle ? `${record.qtyPerBottle} GRAMS` : null,
         )}
-        {renderTagWithHeading(
-          "No. Bottles",
-          record.noOfBottles
-            ? `${record.noOfBottles} ${record.noOfBottles === 1 ? "BOTTLE" : "BOTTLES"}`
-            : null,
-        )}
+        {bottlesFromBatch !== null
+          ? renderTagWithHeading(
+              "Bottles (this batch)",
+              `${fmtBottles(bottlesFromBatch)} OF ${record.noOfBottles ?? "?"}`,
+            )
+          : renderTagWithHeading(
+              "No. Bottles",
+              record.noOfBottles ? fmtBottles(record.noOfBottles) : null,
+            )}
         {record.remarks &&
           renderTagWithHeading("Remarks", `📝 ${record.remarks.toUpperCase()}`)}
       </View>
@@ -2217,14 +2227,18 @@ async function exportToCSV(data, filename) {
         "Variant",
         "Size (ml)",
         "EDT (g)",
-        "Bottles",
-        "Oil Used (kg)",
+        "Bottles (from this batch)",
+        "Oil Used from this batch (kg)",
+        "Total Bottles",
+        "Total Oil Used (kg)",
         "Added By",
       ],
+      // One row per (batch, usage record). For FIFO records split across
+      // batches the per-batch columns show only this batch's share.
       ...data.flatMap((d) =>
         (d.usageRecords ?? []).map((u) => [
           u.date,
-          u.batchNumber,
+          d.batchNumber,
           u.oilName.toUpperCase(),
           u.supplier.toUpperCase(),
           u.client.toUpperCase(),
@@ -2232,6 +2246,8 @@ async function exportToCSV(data, filename) {
           u.variantName.toUpperCase(),
           u.size,
           u.qtyPerBottle,
+          u.bottlesFromBatch ?? u.noOfBottles,
+          Number(u.quantityFromBatch ?? u.totalOilUsed ?? 0).toFixed(4),
           u.noOfBottles,
           Number(u.totalOilUsed ?? 0).toFixed(4),
           u.createdByName ?? "",

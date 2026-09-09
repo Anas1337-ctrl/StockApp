@@ -267,3 +267,51 @@ describe("updateFifoUsage / deleteFifoUsage", () => {
     await assert.rejects(svc.updateFifoUsage({ ...baseArgs(), usageId: "legacy", requiredKg: 1 }), (e) => e.code === "NOT_ALLOCATED");
   });
 });
+
+describe("whole-bottle FIFO through the transaction", () => {
+  test("allocations carry bottle counts and leftovers stay on the batch", async () => {
+    store.clear();
+    seedPurchase("p1", "LW-1", "2026-01-01", 0.35);
+    seedPurchase("p2", "LW-2", "2026-02-01", 5);
+    const res = await svc.recordFifoUsage({
+      ...baseArgs(),
+      candidatePurchaseIds: ["p1", "p2"],
+      requiredKg: 2,
+      bottleKg: 0.05,
+      bottles: 40,
+      usagePayload: { qtyPerBottle: 50, noOfBottles: 40 },
+    });
+    assert.deepEqual(res.allocations.map((a) => [a.batchNumber, a.bottles, a.quantity]), [["LW-1", 7, 0.35], ["LW-2", 33, 1.65]]);
+    const [u] = usageDocs();
+    assert.deepEqual(u.allocations.map((a) => a.bottles), [7, 33]);
+    assert.equal(purchase("p1").quantityAllocated, 0.35);
+    assert.equal(purchase("p2").quantityAllocated, 1.65);
+  });
+
+  test("a batch with less than a bottle's worth is skipped; insufficient aborts", async () => {
+    store.clear();
+    seedPurchase("p1", "A", "2026-01-01", 0.325);
+    seedPurchase("p2", "B", "2026-02-01", 0.325);
+    await assert.rejects(
+      svc.recordFifoUsage({ ...baseArgs(), candidatePurchaseIds: ["p1", "p2"], requiredKg: 0.65, bottleKg: 0.05, bottles: 13 }),
+      (e) => e.code === "INSUFFICIENT_STOCK" && e.wholeBottles === true && e.totalAvailableBottles === 12,
+    );
+    assert.equal(usageDocs().length, 0);
+    const res = await svc.recordFifoUsage({ ...baseArgs(), candidatePurchaseIds: ["p1", "p2"], requiredKg: 0.6, bottleKg: 0.05, bottles: 12 });
+    assert.deepEqual(res.allocations.map((a) => [a.batchNumber, a.bottles]), [["A", 6], ["B", 6]]);
+    assert.equal(purchase("p1").quantityAllocated, 0.3); // 25 g leftover remains
+  });
+
+  test("editing with a new bottle size re-allocates when old split is not whole bottles", async () => {
+    store.clear();
+    seedPurchase("p1", "A", "2026-01-01", 0.35);
+    seedPurchase("p2", "B", "2026-02-01", 5);
+    const { id } = await svc.recordFifoUsage({ ...baseArgs(), candidatePurchaseIds: ["p1", "p2"], requiredKg: 2, bottleKg: 0.05, bottles: 40 });
+    // same 2 kg total, now 20 bottles × 100 g: batch A (350 g) fills 3, not 3.5
+    const res = await svc.updateFifoUsage({ ...baseArgs(), candidatePurchaseIds: ["p1", "p2"], usageId: id, requiredKg: 2, bottleKg: 0.1, bottles: 20 });
+    assert.equal(res.reallocated, true);
+    assert.deepEqual(res.allocations.map((a) => [a.batchNumber, a.bottles, a.quantity]), [["A", 3, 0.3], ["B", 17, 1.7]]);
+    assert.equal(purchase("p1").quantityAllocated, 0.3);
+    assert.equal(purchase("p2").quantityAllocated, 1.7);
+  });
+});

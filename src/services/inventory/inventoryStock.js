@@ -121,9 +121,26 @@ export function getUsageQuantityForPurchase(usageDoc, purchase) {
 }
 
 /**
+ * Number of bottles a quantity of oil (kg) fills at `qtyPerBottle` grams per
+ * bottle. Rounded to 2 decimals — a batch may run out mid-bottle, in which
+ * case the fraction is genuinely what that batch contributed.
+ * Returns null when qtyPerBottle is missing/zero.
+ *
+ * Example: 0.35 kg from a batch at 50 g per bottle → 7 bottles.
+ */
+export function bottlesFromKg(kg, qtyPerBottleGrams) {
+  const grams = toNumber(kg) * 1000;
+  const perBottle = toNumber(qtyPerBottleGrams);
+  if (perBottle <= 0) return null;
+  return Math.round((grams / perBottle) * 100) / 100;
+}
+
+/**
  * All usage records that consumed from a purchase. Each record is annotated
- * with `quantityFromBatch` (kg taken from THIS purchase). Original docs are
- * not mutated.
+ * with `quantityFromBatch` (kg taken from THIS purchase) and
+ * `bottlesFromBatch` (how many bottles that quantity filled — for a FIFO
+ * record split across batches this is less than `noOfBottles`).
+ * Original docs are not mutated.
  */
 export function usageRecordsForPurchase(purchase, usage) {
   const out = [];
@@ -132,7 +149,22 @@ export function usageRecordsForPurchase(purchase, usage) {
     const matches = isAllocatedUsage(u)
       ? u.allocations.some((a) => a?.purchaseId === purchase?.id)
       : u?.batchNumber === purchase?.batchNumber;
-    if (matches) out.push({ ...u, quantityFromBatch: qty });
+    if (matches) {
+      // Prefer the whole-bottle count stored on the allocation (new records);
+      // fall back to deriving it from grams for older FIFO/legacy records.
+      const own = isAllocatedUsage(u)
+        ? u.allocations.filter((a) => a?.purchaseId === purchase?.id)
+        : [];
+      const storedBottles =
+        own.length > 0 && own.every((a) => Number.isFinite(Number(a.bottles)))
+          ? own.reduce((s, a) => s + Number(a.bottles), 0)
+          : null;
+      out.push({
+        ...u,
+        quantityFromBatch: qty,
+        bottlesFromBatch: storedBottles ?? bottlesFromKg(qty, u.qtyPerBottle),
+      });
+    }
   }
   return out;
 }
